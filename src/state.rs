@@ -124,7 +124,6 @@ impl AppState {
             crate::relay::RelayOptions::new(
                 Duration::from_secs(config.fetch_timeout_secs),
                 config.relay_max_subscriptions,
-                config.relay_max_connections,
             ),
         );
         let profiles = crate::profiles::Profiles::new(

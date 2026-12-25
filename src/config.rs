@@ -12,10 +12,8 @@ pub struct Config {
     /// The only relay we query. Config, not an `nprofile` hint. CONTEXT.md.
     pub local_relay_url: String,
     /// Reads open at once on one relay connection. The search relay refuses
-    /// past 50 (its NIP-11 `max_subscriptions`).
+    /// past 50 (its NIP-11 `max_subscriptions`); more reads open more connections.
     pub relay_max_subscriptions: usize,
-    /// Relay connections when the first is full. Normally there is one.
-    pub relay_max_connections: usize,
     /// How long a kind-0 is reused across cards and note mentions. Short: it
     /// adds to `cache_ttl_secs` before a renamed profile shows. 0 keeps none.
     pub profile_cache_ttl_secs: u64,
@@ -185,7 +183,6 @@ impl Config {
             local_relay_url: var("LOCAL_RELAY_URL", "wss://search.brainstorm.world"),
             // Clamped: with no slot, no read would ever start.
             relay_max_subscriptions: parse::<usize>("RELAY_MAX_SUBSCRIPTIONS", 40).max(1),
-            relay_max_connections: parse::<usize>("RELAY_MAX_CONNECTIONS", 4).max(1),
             profile_cache_ttl_secs: parse("PROFILE_CACHE_TTL_SECS", 60),
             card_cache_capacity: parse("CACHE_MAX_ENTRIES", 500),
             png_cache_max_bytes: parse("CACHE_MAX_BYTES", 64 * 1024 * 1024),

@@ -76,7 +76,7 @@ impl Socket {
 }
 
 fn options(read_ms: u64) -> RelayOptions {
-    RelayOptions::new(Duration::from_millis(read_ms), 40, 1)
+    RelayOptions::new(Duration::from_millis(read_ms), 40)
 }
 
 type Read = tokio::task::JoinHandle<anyhow::Result<Vec<Value>>>;
@@ -271,68 +271,72 @@ async fn an_idle_socket_is_pinged() {
 }
 
 #[tokio::test]
-async fn reads_past_the_cap_wait_for_a_slot() {
+async fn a_freed_subscription_is_reused_before_another_connection() {
     let (relay, url) = Relay::start().await;
-    let client = RelayClient::new(url, RelayOptions::new(WAIT, 2, 1));
-    let reads: Vec<_> = ["a", "b", "c"].map(|n| read(&client, n)).into();
+    let client = RelayClient::new(url, RelayOptions::new(WAIT, 1));
+    let first = read(&client, "0");
     let mut ws = relay.accept().await;
-    let (first, _) = ws.expect("REQ").await;
-    let (second, _) = ws.expect("REQ").await;
-    ws.assert_quiet().await;
-    ws.eose(&first).await;
-    // The slot is given up before the next REQ takes it, on the wire too.
-    assert_eq!(ws.expect("CLOSE").await.0, first);
-    let (third, _) = ws.expect("REQ").await;
-    ws.eose(&second).await;
-    ws.eose(&third).await;
-    for r in reads {
-        r.await.unwrap().unwrap();
+    let (mut sub, _) = ws.expect("REQ").await;
+    let mut open = first;
+    for name in ["1", "2", "3"] {
+        ws.eose(&sub).await;
+        open.await.unwrap().unwrap();
+        open = read(&client, name);
+        // Closed on the wire too before its place is taken.
+        assert_eq!(ws.expect("CLOSE").await.0, sub);
+        sub = ws.expect("REQ").await.0;
     }
+    relay.assert_no_dial().await;
 }
 
 #[tokio::test]
-async fn a_spare_connection_opens_when_full_and_closes_when_idle() {
+async fn connections_grow_with_load_and_close_when_idle() {
     let (relay, url) = Relay::start().await;
     let client = RelayClient::new(
         url,
         RelayOptions {
             ping_every: Duration::from_millis(200),
-            ..RelayOptions::new(WAIT, 1, 2)
+            ..RelayOptions::new(WAIT, 1)
         },
     );
-    let a = read(&client, "a");
-    let mut first = relay.accept().await;
-    let (sub_a, _) = first.expect("REQ").await;
-    let (b, c) = (read(&client, "b"), read(&client, "c"));
-    let mut spare = relay.accept().await;
-    let (sub_b, _) = spare.expect("REQ").await;
-    spare.assert_quiet().await; // `c` waits: both are full
+    // One at a time, so the first socket accepted is the first lane's.
+    let (mut reads, mut sockets) = (Vec::new(), Vec::new());
+    for name in ["a", "b", "c", "d", "e", "f"] {
+        reads.push(read(&client, name));
+        let mut ws = relay.accept().await;
+        let (sub, _) = ws.expect("REQ").await;
+        sockets.push((ws, sub));
+    }
+    assert_eq!(client.stats()["connected"], 6);
+    assert_eq!(client.stats()["subscriptions"], 6);
+    for (ws, sub) in &mut sockets {
+        ws.eose(sub).await;
+    }
+    for r in reads {
+        r.await.unwrap().unwrap();
+    }
 
-    first.eose(&sub_a).await;
-    a.await.unwrap().unwrap();
-    first.expect("CLOSE").await;
-    let (sub_c, _) = first.expect("REQ").await;
-    first.eose(&sub_c).await;
-    spare.eose(&sub_b).await;
-    b.await.unwrap().unwrap();
-    c.await.unwrap().unwrap();
-
-    // Keep the first one answering pings while the spare runs out of use.
+    let mut sockets = sockets.into_iter().map(|(ws, _)| ws);
+    // Keep the first answering pings while the spares run out of use.
+    let mut first = sockets.next().unwrap();
     let first = tokio::spawn(async move {
         first.expect("CLOSE").await;
         first.expect("REQ").await;
         first
     });
-    spare.expect("CLOSE").await;
-    let closed = timeout(WAIT, async {
-        while !matches!(spare.0.next().await, Some(Ok(Message::Close(_))) | None) {}
+    let closing = sockets.map(|mut ws| async move {
+        while !matches!(ws.0.next().await, Some(Ok(Message::Close(_))) | None) {}
     });
-    closed.await.expect("the spare stayed open");
+    timeout(WAIT, futures_util::future::join_all(closing))
+        .await
+        .expect("a spare stayed open");
+    // The close frame goes out just before the count drops.
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(client.stats()["connected"], 1);
 
-    let d = read(&client, "d");
-    first.await.unwrap(); // `d` went to the first
-    d.abort();
+    let again = read(&client, "g");
+    first.await.unwrap(); // it went to the first
+    again.abort();
     relay.assert_no_dial().await;
 }
 

@@ -129,9 +129,8 @@ with a different audience and is free to look different.
   for, not asked for again.
 - **Relay connection**: one per process, opened by the first read and kept.
   Every read is a subscription on it (`src/relay.rs`). When its
-  `RELAY_MAX_SUBSCRIPTIONS` are all taken, reads spill onto up to
-  `RELAY_MAX_CONNECTIONS` in all, and the extra ones close once idle; past that
-  they queue inside their own `FETCH_TIMEOUT_SECS`. A lost connection is redialled by the reads that need
+  `RELAY_MAX_SUBSCRIPTIONS` are all taken, the next read opens another
+  connection, as many as the load needs; the extra ones close once idle. A lost connection is redialled by the reads that need
   it, each resent once. A read the relay refuses (`CLOSED`) or that loses its
   connection twice has failed; it is never taken for an empty answer.
 - **Relationship counts**: one call to ORE-02
@@ -211,8 +210,7 @@ container; the caches are in-memory, so restarting is what resets them.
 | `API_BASE_URL` | `http://brainstorm-server:8000` | follower counts (ORE-02 `/stats/pubkey`) |
 | `APP_BASE_URL` | `https://brainstorm.world` | **every** absolute URL we emit |
 | `LOCAL_RELAY_URL` | `wss://search.brainstorm.world` | the only relay queried; must accept NIP-50 `search` (strfry rejects it) |
-| `RELAY_MAX_SUBSCRIPTIONS` | `40` | reads open at once per relay connection. Keep under the relay's NIP-11 `max_subscriptions` (50) |
-| `RELAY_MAX_CONNECTIONS` | `4` | relay connections under load; one is enough until its subscriptions are all taken |
+| `RELAY_MAX_SUBSCRIPTIONS` | `40` | reads open at once per relay connection; more open another. Keep under the relay's NIP-11 `max_subscriptions` (50) |
 | `PROFILE_CACHE_TTL_SECS` | `60` | how long a kind-0 is reused across pages; `0` keeps none |
 | `CACHE_MAX_ENTRIES` | `500` | card LRU size |
 | `CACHE_MAX_BYTES` | `67108864` (64 MB) | rendered-PNG LRU cap |

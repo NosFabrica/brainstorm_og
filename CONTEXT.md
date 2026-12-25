@@ -82,8 +82,8 @@ a subscription on it.
 
 The relay caps subscriptions per connection (50; we use 40). With a relay
 answering in 1 s, one socket finished 120 of 400 concurrent reads before they
-timed out, so reads spill onto spare connections, up to
-`RELAY_MAX_CONNECTIONS`, when the first is full. Spares close once idle.
+timed out. So a read that finds every connection full opens another, with no
+limit on how many, and the extra ones close once idle.
 
 Reads are not merged into shared REQs: separate subscriptions were as fast, and
 merging would tie one read's limit and failure to another's. The exception is

@@ -13,16 +13,17 @@
 //! task owns the socket; [`RelayClient::read`] hands it filters and waits. The
 //! task dials on the first read and redials when a read finds the socket gone.
 //!
-//! Relays cap subscriptions per connection, so when that one is full, and only
-//! then, reads spill onto further ones, which close again once idle. Without
-//! them a slow relay turns the cap into a queue most reads time out in.
+//! Relays cap subscriptions per connection, so when every open one is full, and
+//! only then, a read opens another. There is no limit on how many: queueing
+//! behind one makes reads time out exactly when the relay is slow. The extra
+//! ones close again once idle.
 
 use anyhow::{anyhow, bail, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
@@ -38,13 +39,11 @@ const MAX_SENDS: u8 = 2;
 
 #[derive(Clone, Debug)]
 pub struct RelayOptions {
-    /// Whole budget of one read: queueing, dialling and any resend included.
+    /// Whole budget of one read: dialling and any resend included.
     pub read_timeout: Duration,
     /// Open subscriptions per connection. Relays refuse REQs over their own
     /// `max_subscriptions` (NIP-11), so stay under it.
     pub max_subscriptions: usize,
-    /// Connections when every subscription is taken; reads past that queue.
-    pub max_connections: usize,
     /// Keeps an idle socket open through the proxies in between.
     pub ping_every: Duration,
     /// Silence after a ping that means the socket is dead. Well under
@@ -53,11 +52,10 @@ pub struct RelayOptions {
 }
 
 impl RelayOptions {
-    pub fn new(read_timeout: Duration, max_subscriptions: usize, max_connections: usize) -> Self {
+    pub fn new(read_timeout: Duration, max_subscriptions: usize) -> Self {
         RelayOptions {
             read_timeout,
             max_subscriptions,
-            max_connections,
             ping_every: Duration::from_secs(25),
             pong_wait: read_timeout / 2,
         }
@@ -73,27 +71,19 @@ pub struct RelayClient {
 struct Inner {
     url: String,
     options: RelayOptions,
-    /// Filled from the front, so the later ones are used only under load.
+    /// Filled from the front and grown when all are full, so the later ones are
+    /// used only under load.
     lanes: Mutex<Vec<Lane>>,
     next_id: AtomicU64,
-    /// One per subscription of every lane: a permit means some lane has room.
-    slots: Arc<Semaphore>,
     stats: Arc<Stats>,
 }
 
 /// One connection's place, whether or not it is open.
 struct Lane {
-    /// The connection task's inbox. Spawned on the first read, so building the
-    /// client needs no runtime, and again should the task ever die.
-    task: Option<mpsc::UnboundedSender<Command>>,
+    /// The connection task's inbox.
+    task: mpsc::UnboundedSender<Command>,
+    /// Held by a read until its subscription is closed.
     slots: Arc<Semaphore>,
-}
-
-/// Held by a read until its subscription is closed. The lane's is declared
-/// first, so it drops first and `any` never promises room that isn't there yet.
-struct Slot {
-    _lane: OwnedSemaphorePermit,
-    _any: OwnedSemaphorePermit,
 }
 
 #[derive(Default)]
@@ -115,7 +105,7 @@ struct Subscription {
     events: Vec<Value>,
     sends: u8,
     reply: oneshot::Sender<Result<Vec<Value>>>,
-    _slot: Slot,
+    slot: OwnedSemaphorePermit,
 }
 
 /// Frees the subscription of a read that timed out or was dropped.
@@ -135,17 +125,7 @@ impl RelayClient {
         RelayClient {
             inner: Arc::new(Inner {
                 url: url.into(),
-                slots: Arc::new(Semaphore::new(
-                    options.max_subscriptions * options.max_connections,
-                )),
-                lanes: Mutex::new(
-                    (0..options.max_connections)
-                        .map(|_| Lane {
-                            task: None,
-                            slots: Arc::new(Semaphore::new(options.max_subscriptions)),
-                        })
-                        .collect(),
-                ),
+                lanes: Mutex::default(),
                 options,
                 next_id: AtomicU64::new(1),
                 stats: Arc::default(),
@@ -176,8 +156,7 @@ impl RelayClient {
             [only] => only.get("limit").and_then(Value::as_u64),
             _ => None,
         };
-        let any = self.inner.slots.clone().acquire_owned().await?;
-        let (task, slot) = self.lane(any)?;
+        let (task, slot) = self.lane();
         let id = self.inner.next_id.fetch_add(1, Relaxed);
         let (reply, answer) = oneshot::channel();
         let subscription = Subscription {
@@ -186,7 +165,7 @@ impl RelayClient {
             events: Vec::new(),
             sends: 0,
             reply,
-            _slot: slot,
+            slot,
         };
         let _cancel = CancelOnDrop {
             task: task.clone(),
@@ -197,49 +176,57 @@ impl RelayClient {
         answer.await.map_err(|_| anyhow!("relay task is gone"))?
     }
 
-    /// The first lane with room. Picked under the lock: slots are only freed
-    /// meanwhile, never taken, so `any` guarantees the search finds one.
-    fn lane(&self, any: OwnedSemaphorePermit) -> Result<(mpsc::UnboundedSender<Command>, Slot)> {
-        let inner = &*self.inner;
-        let mut lanes = inner.lanes.lock().unwrap_or_else(PoisonError::into_inner);
-        let (index, lane, permit) = lanes
-            .iter_mut()
-            .enumerate()
-            .find_map(|(i, lane)| {
-                let permit = lane.slots.clone().try_acquire_owned().ok()?;
-                Some((i, lane, permit))
-            })
-            .ok_or_else(|| anyhow!("no relay connection has room"))?;
-        let slot = Slot {
-            _lane: permit,
-            _any: any,
-        };
-        if let Some(task) = lane.task.as_ref().filter(|t| !t.is_closed()) {
-            return Ok((task.clone(), slot));
+    /// The first lane with room, or a new one. Spawned here, not in `new`, so
+    /// building the client needs no runtime.
+    fn lane(&self) -> (mpsc::UnboundedSender<Command>, OwnedSemaphorePermit) {
+        let mut lanes = self.lanes();
+        // A task only ends early by panicking; its lane is no use after that.
+        lanes.retain(|lane| !lane.task.is_closed());
+        loop {
+            for lane in lanes.iter() {
+                if let Ok(slot) = lane.slots.clone().try_acquire_owned() {
+                    return (lane.task.clone(), slot);
+                }
+            }
+            let spare = !lanes.is_empty();
+            lanes.push(self.spawn_lane(spare));
         }
+    }
+
+    fn lanes(&self) -> MutexGuard<'_, Vec<Lane>> {
+        self.inner
+            .lanes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn spawn_lane(&self, spare: bool) -> Lane {
         let (task, inbox) = mpsc::unbounded_channel();
         let connection = Connection {
-            spare: index > 0,
-            url: inner.url.clone(),
-            options: inner.options.clone(),
-            stats: inner.stats.clone(),
+            spare,
+            url: self.inner.url.clone(),
+            options: self.inner.options.clone(),
+            stats: self.inner.stats.clone(),
             inbox,
             open: HashMap::new(),
         };
-        lane.task = Some(task.clone());
         tokio::spawn(connection.run());
-        Ok((task, slot))
+        Lane {
+            task,
+            slots: Arc::new(Semaphore::new(self.inner.options.max_subscriptions)),
+        }
     }
 
     /// For `/healthz`: connections open now, and ever opened. The latter growing
     /// under steady traffic means sockets aren't being kept.
     pub fn stats(&self) -> Value {
-        let options = &self.inner.options;
-        let max = options.max_subscriptions * options.max_connections;
+        let max = self.inner.options.max_subscriptions;
+        let taken = |lane: &Lane| max.saturating_sub(lane.slots.available_permits());
+        let subscriptions: usize = self.lanes().iter().map(taken).sum();
         json!({
             "connected": self.inner.stats.connected.load(Relaxed),
             "connections": self.inner.stats.connections.load(Relaxed),
-            "subscriptions": max.saturating_sub(self.inner.slots.available_permits()),
+            "subscriptions": subscriptions,
         })
     }
 }
@@ -463,6 +450,8 @@ impl Connection {
 
     fn finish(&mut self, id: u64, answer: Result<Vec<Value>>) {
         if let Some(sub) = self.open.remove(&id) {
+            // First, or the reader's next read could find this lane still full.
+            drop(sub.slot);
             let _ = sub.reply.send(answer);
         }
     }

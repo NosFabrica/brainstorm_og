@@ -22,7 +22,7 @@ fn kind0(pubkey: &str, name: &str) -> Value {
 fn profiles(relay: &StubRelay, ttl_ms: u64, missing_ms: u64) -> Profiles {
     let client = RelayClient::new(
         &*relay.url,
-        RelayOptions::new(Duration::from_millis(500), 40, 1),
+        RelayOptions::new(Duration::from_millis(500), 40),
     );
     Profiles::new(
         client,

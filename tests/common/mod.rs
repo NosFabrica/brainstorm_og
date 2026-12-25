@@ -18,7 +18,6 @@ pub fn config() -> Config {
         app_base_url: "https://brainstorm.test".into(),
         local_relay_url: "ws://127.0.0.1:1".into(),
         relay_max_subscriptions: 40,
-        relay_max_connections: 4,
         profile_cache_ttl_secs: 60,
         card_cache_capacity: 16,
         png_cache_max_bytes: 8 * 1024 * 1024,
