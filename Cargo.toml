@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum = "0.8"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync"] }
 tower = { version = "0.5", features = ["limit"] }
 tower-http = { version = "0.6", features = ["trace", "timeout", "catch-panic", "limit"] }
 bytes = "1"
@@ -25,7 +25,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "cha
 url = "2"
 futures-util = { version = "0.3", features = ["sink"] }
 
-# Kind-0 metadata from the in-cluster relay (one relay, from config).
+# Reads from the search relay (one relay, from config).
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 
 # NIP-19 decode (npub / nprofile).

@@ -11,6 +11,12 @@ pub struct Config {
     pub app_base_url: String,
     /// The only relay we query. Config, not an `nprofile` hint. CONTEXT.md.
     pub local_relay_url: String,
+    /// Reads open at once on the one relay connection; more queue. The search
+    /// relay refuses past 50 (its NIP-11 `max_subscriptions`).
+    pub relay_max_subscriptions: usize,
+    /// How long a kind-0 is reused across cards and note mentions. Short: it
+    /// adds to `cache_ttl_secs` before a renamed profile shows. 0 keeps none.
+    pub profile_cache_ttl_secs: u64,
     pub card_cache_capacity: u64,
     pub png_cache_max_bytes: u64,
     pub cache_ttl_secs: u64,
@@ -52,9 +58,9 @@ pub struct Config {
     ///   8 renders x 32 MB decode ceiling ...... 256 MB  (bound, not typical)
     ///   16 previews x 512 KB body cap .........   8 MB
     ///   cache ceilings (64 png + 16 preview
-    ///     + 16 map tiles) .....................  98 MB
+    ///     + 16 map tiles + 8 profiles) ........ 106 MB
     ///   runtime floor .........................  25 MB
-    ///                                    peak  ~ 387 MB of 512Mi
+    ///                                    peak  ~ 395 MB of 512Mi
     ///
     /// Fonts (~22 MB) are file-mapped once, shared by resvg and measuring.
     ///
@@ -175,6 +181,9 @@ impl Config {
                 .to_string(),
             app_base_url,
             local_relay_url: var("LOCAL_RELAY_URL", "wss://search.brainstorm.world"),
+            // Clamped: with no slot, no read would ever start.
+            relay_max_subscriptions: parse::<usize>("RELAY_MAX_SUBSCRIPTIONS", 40).max(1),
+            profile_cache_ttl_secs: parse("PROFILE_CACHE_TTL_SECS", 60),
             card_cache_capacity: parse("CACHE_MAX_ENTRIES", 500),
             png_cache_max_bytes: parse("CACHE_MAX_BYTES", 64 * 1024 * 1024),
             cache_ttl_secs: parse("CACHE_TTL_SECS", 600),

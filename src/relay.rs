@@ -1,103 +1,454 @@
-//! Kind-0 metadata from the search relay.
+//! Reads from the search relay, all of them over one shared connection.
 //!
 //! One relay, from config — deliberately not a fan-out. The original design
 //! raced six public relays behind `nprofile` hints, which is what produced a
 //! ~12s worst case on a cache miss and dialled attacker-supplied addresses.
-//! Profiles come from the shared search relay (`wss://search.brainstorm.world`),
+//! Everything comes from the shared search relay (`wss://search.brainstorm.world`),
 //! which carries no SSRF surface because the URL is ours, not the pointer's.
-//! It refuses a read naming no lens, so the REQ carries `include:spam`: plain
-//! recall, no ranking, nothing filtered.
+//! It refuses a read naming no lens, so every filter carries `include:spam`:
+//! plain recall, no ranking, nothing filtered.
+//!
+//! Dialling cost about three times what the read itself did (~290 ms against
+//! ~100 ms), so the socket is kept and each read is a subscription on it. One
+//! task owns the socket; [`RelayClient::read`] hands it filters and waits. The
+//! task dials on the first read and redials when a read finds the socket gone.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::time::timeout;
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::time::{interval_at, sleep_until, timeout, Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::data::ProfileMeta;
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Query the relay for a pubkey's kind-0 event, bounded by `timeout_secs`.
-pub async fn fetch_kind0(
-    relay_url: &str,
-    pubkey_hex: &str,
-    timeout_secs: u64,
-) -> Result<ProfileMeta> {
-    let filter = json!({ "authors": [pubkey_hex], "kinds": [0], "limit": 1 });
-    let events = fetch_events(relay_url, filter, timeout_secs).await?;
-    let event = events
-        .iter()
-        .filter(|e| e.get("kind").and_then(Value::as_u64) == Some(0))
-        .max_by_key(|e| e.get("created_at").and_then(Value::as_u64))
-        .ok_or_else(|| anyhow!("no kind-0 event from {relay_url}"))?;
-    // A malformed `content` is a bad event, not a failed fetch.
-    ProfileMeta::from_kind0_content(event.get("content").and_then(Value::as_str).unwrap_or("{}"))
+/// Times a read is put on a socket before a drop fails it: once, and once more
+/// if the connection under it goes away.
+const MAX_SENDS: u8 = 2;
+
+#[derive(Clone, Debug)]
+pub struct RelayOptions {
+    /// Whole budget of one read: queueing, dialling and any resend included.
+    pub read_timeout: Duration,
+    /// Open subscriptions at once; reads past it queue. Relays refuse REQs over
+    /// their own `max_subscriptions` (NIP-11), so stay under it.
+    pub max_subscriptions: usize,
+    /// Keeps an idle socket open through the proxies in between.
+    pub ping_every: Duration,
+    /// Silence after a ping that means the socket is dead. Well under
+    /// `read_timeout`, so a read that lands on a dead one still has time to redial.
+    pub pong_wait: Duration,
 }
 
-/// Every event the relay returns for `filter` up to EOSE. `include:spam` is
-/// added here so no read can forget the lens.
-pub async fn fetch_events(relay_url: &str, filter: Value, timeout_secs: u64) -> Result<Vec<Value>> {
-    fetch_events_matching(relay_url, vec![filter], timeout_secs).await
-}
-
-/// Every event matching any of `filters`, in one REQ on one connection, up to
-/// EOSE. Each filter gets the `include:spam` lens.
-pub async fn fetch_events_matching(
-    relay_url: &str,
-    mut filters: Vec<Value>,
-    timeout_secs: u64,
-) -> Result<Vec<Value>> {
-    for f in &mut filters {
-        f["search"] = json!("include:spam");
-    }
-    timeout(
-        Duration::from_secs(timeout_secs),
-        fetch_inner(relay_url, filters),
-    )
-    .await
-    .map_err(|_| anyhow!("relay {relay_url} timed out"))?
-}
-
-async fn fetch_inner(relay_url: &str, filters: Vec<Value>) -> Result<Vec<Value>> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(relay_url).await?;
-    // A `limit` ends the read early only when it is the whole question.
-    let limit = match filters.as_slice() {
-        [only] => only.get("limit").and_then(Value::as_u64),
-        _ => None,
-    };
-    let mut req = vec![json!("REQ"), json!("og")];
-    req.extend(filters);
-    ws.send(Message::Text(Value::Array(req).to_string().into()))
-        .await?;
-
-    let mut events = Vec::new();
-    while let Some(msg) = ws.next().await {
-        let text = match msg? {
-            Message::Text(t) => t.to_string(),
-            Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
-            Message::Close(_) => break,
-            _ => continue,
-        };
-        let Ok(value) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        let Some(arr) = value.as_array() else {
-            continue;
-        };
-        // Anything else, the AUTH challenge included, is ignored.
-        match arr.first().and_then(Value::as_str) {
-            Some("EVENT") => {
-                if let Some(event) = arr.get(2) {
-                    events.push(event.clone());
-                    if limit.is_some_and(|l| events.len() as u64 >= l) {
-                        break;
-                    }
-                }
-            }
-            Some("EOSE") | Some("CLOSED") => break,
-            _ => {}
+impl RelayOptions {
+    pub fn new(read_timeout: Duration, max_subscriptions: usize) -> Self {
+        RelayOptions {
+            read_timeout,
+            max_subscriptions,
+            ping_every: Duration::from_secs(25),
+            pong_wait: read_timeout / 2,
         }
     }
-    let _ = ws.close(None).await;
-    Ok(events)
+}
+
+/// Handle to the shared connection. Clones share it.
+#[derive(Clone)]
+pub struct RelayClient {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    url: String,
+    options: RelayOptions,
+    /// The connection task's inbox. Spawned on the first read, so building the
+    /// client needs no runtime, and again should the task ever die.
+    task: Mutex<Option<mpsc::UnboundedSender<Command>>>,
+    next_id: AtomicU64,
+    /// Held by a read until its subscription is closed.
+    slots: Arc<Semaphore>,
+    stats: Arc<Stats>,
+}
+
+#[derive(Default)]
+struct Stats {
+    connected: AtomicBool,
+    connections: AtomicU64,
+}
+
+enum Command {
+    Read(u64, Subscription),
+    /// The reader is gone: close its subscription, if it is still open.
+    Cancel(u64),
+}
+
+struct Subscription {
+    filters: Vec<Value>,
+    /// Ends the read early, when a `limit` is the whole question.
+    limit: Option<u64>,
+    events: Vec<Value>,
+    sends: u8,
+    reply: oneshot::Sender<Result<Vec<Value>>>,
+    _slot: OwnedSemaphorePermit,
+}
+
+/// Frees the subscription of a read that timed out or was dropped.
+struct CancelOnDrop {
+    task: mpsc::UnboundedSender<Command>,
+    id: u64,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        let _ = self.task.send(Command::Cancel(self.id));
+    }
+}
+
+impl RelayClient {
+    pub fn new(url: impl Into<String>, options: RelayOptions) -> Self {
+        RelayClient {
+            inner: Arc::new(Inner {
+                url: url.into(),
+                slots: Arc::new(Semaphore::new(options.max_subscriptions)),
+                options,
+                task: Mutex::default(),
+                next_id: AtomicU64::new(1),
+                stats: Arc::default(),
+            }),
+        }
+    }
+
+    pub fn url(&self) -> &str {
+        &self.inner.url
+    }
+
+    /// Every event matching any of `filters`, in one REQ, up to EOSE. The
+    /// `include:spam` lens is added here so no read can forget it.
+    ///
+    /// `Ok` means the relay finished answering: a refusal (`CLOSED`) or a lost
+    /// connection is an error, never an empty or partial result.
+    pub async fn read(&self, filters: Vec<Value>) -> Result<Vec<Value>> {
+        timeout(self.inner.options.read_timeout, self.subscribe(filters))
+            .await
+            .map_err(|_| anyhow!("relay {} timed out", self.url()))?
+    }
+
+    async fn subscribe(&self, mut filters: Vec<Value>) -> Result<Vec<Value>> {
+        for f in &mut filters {
+            f["search"] = json!("include:spam");
+        }
+        let limit = match filters.as_slice() {
+            [only] => only.get("limit").and_then(Value::as_u64),
+            _ => None,
+        };
+        let slot = self.inner.slots.clone().acquire_owned().await?;
+        let task = self.task();
+        let id = self.inner.next_id.fetch_add(1, Relaxed);
+        let (reply, answer) = oneshot::channel();
+        let subscription = Subscription {
+            filters,
+            limit,
+            events: Vec::new(),
+            sends: 0,
+            reply,
+            _slot: slot,
+        };
+        let _cancel = CancelOnDrop {
+            task: task.clone(),
+            id,
+        };
+        task.send(Command::Read(id, subscription))
+            .map_err(|_| anyhow!("relay task is gone"))?;
+        answer.await.map_err(|_| anyhow!("relay task is gone"))?
+    }
+
+    fn task(&self) -> mpsc::UnboundedSender<Command> {
+        let mut task = self
+            .inner
+            .task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match task.as_ref() {
+            Some(tx) if !tx.is_closed() => tx.clone(),
+            _ => {
+                let (tx, inbox) = mpsc::unbounded_channel();
+                let connection = Connection {
+                    url: self.inner.url.clone(),
+                    options: self.inner.options.clone(),
+                    stats: self.inner.stats.clone(),
+                    inbox,
+                    open: HashMap::new(),
+                };
+                tokio::spawn(connection.run());
+                *task = Some(tx.clone());
+                tx
+            }
+        }
+    }
+
+    /// For `/healthz`. `connections` counts every one opened, so growth under
+    /// steady traffic means the socket isn't being kept.
+    pub fn stats(&self) -> Value {
+        let max = self.inner.options.max_subscriptions;
+        json!({
+            "connected": self.inner.stats.connected.load(Relaxed),
+            "connections": self.inner.stats.connections.load(Relaxed),
+            "subscriptions": max - self.inner.slots.available_permits().min(max),
+        })
+    }
+}
+
+/// Why the task stopped using a socket.
+enum End {
+    /// Every client is gone.
+    Unused,
+    Lost(anyhow::Error),
+}
+
+/// The task's side: the socket and what is open on it.
+struct Connection {
+    url: String,
+    options: RelayOptions,
+    stats: Arc<Stats>,
+    inbox: mpsc::UnboundedReceiver<Command>,
+    open: HashMap<u64, Subscription>,
+}
+
+impl Connection {
+    async fn run(mut self) {
+        loop {
+            // No reads, no socket: a relay that hangs up on idle clients is
+            // redialled when someone asks, not in a loop.
+            while self.open.is_empty() {
+                match self.inbox.recv().await {
+                    Some(Command::Read(id, sub)) => self.open.insert(id, sub),
+                    Some(Command::Cancel(_)) => continue,
+                    None => return,
+                };
+            }
+            let ws = match self.dial().await {
+                Ok(ws) => ws,
+                Err(End::Unused) => return,
+                Err(End::Lost(_)) => continue,
+            };
+            self.stats.connections.fetch_add(1, Relaxed);
+            self.stats.connected.store(true, Relaxed);
+            let end = self.serve(ws).await;
+            self.stats.connected.store(false, Relaxed);
+            match end {
+                End::Unused => return,
+                End::Lost(e) => self.lost(&e),
+            }
+        }
+    }
+
+    /// Open a socket while still taking commands. A failure answers the reads
+    /// that were waiting for this dial; later ones get a dial of their own.
+    async fn dial(&mut self) -> Result<Ws, End> {
+        let waiting: Vec<u64> = self.open.keys().copied().collect();
+        let url = self.url.clone();
+        // `true`: no Nagle. Small writes on a long-lived socket would wait for ACKs.
+        let connect = timeout(
+            self.options.read_timeout,
+            tokio_tungstenite::connect_async_with_config(&url, None, true),
+        );
+        tokio::pin!(connect);
+        let result = loop {
+            tokio::select! {
+                done = &mut connect => break done,
+                command = self.inbox.recv() => match command {
+                    Some(Command::Read(id, sub)) => { self.open.insert(id, sub); }
+                    Some(Command::Cancel(id)) => { self.open.remove(&id); }
+                    None => return Err(End::Unused),
+                },
+            }
+        };
+        let error = match result {
+            Ok(Ok((ws, _))) => return Ok(ws),
+            Ok(Err(e)) => anyhow!("connecting to {url}: {e}"),
+            Err(_) => anyhow!("connecting to {url} timed out"),
+        };
+        for id in waiting {
+            self.finish(id, Err(anyhow!("{error}")));
+        }
+        Err(End::Lost(error))
+    }
+
+    /// Run reads over `ws` until it is lost or nobody needs it.
+    async fn serve(&mut self, mut ws: Ws) -> End {
+        match self.serve_inner(&mut ws).await {
+            Ok(()) => {
+                let _ = timeout(self.options.pong_wait, ws.close(None)).await;
+                End::Unused
+            }
+            Err(e) => End::Lost(e),
+        }
+    }
+
+    async fn serve_inner(&mut self, ws: &mut Ws) -> Result<()> {
+        let RelayOptions {
+            ping_every,
+            pong_wait,
+            ..
+        } = self.options;
+        let mut ping = interval_at(Instant::now() + ping_every, ping_every);
+        ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut heard = Instant::now();
+        // Set while a ping is unanswered: when to give the socket up.
+        let mut dead_at: Option<Instant> = None;
+
+        // What was waiting for the dial, or was open on the last socket.
+        let waiting: Vec<u64> = self.open.keys().copied().collect();
+        for id in waiting {
+            self.request(ws, id).await?;
+        }
+
+        loop {
+            let mut probe = false;
+            tokio::select! {
+                frame = ws.next() => {
+                    let Some(frame) = frame else { bail!("connection ended") };
+                    heard = Instant::now();
+                    dead_at = None;
+                    match frame? {
+                        Message::Text(t) => self.receive(ws, t.as_bytes()).await?,
+                        Message::Binary(b) => self.receive(ws, &b).await?,
+                        Message::Close(_) => bail!("closed by the relay"),
+                        _ => {}
+                    }
+                }
+                command = self.inbox.recv() => match command {
+                    Some(Command::Read(id, sub)) => {
+                        self.open.insert(id, sub);
+                        self.request(ws, id).await?;
+                        // A socket can die without a word. Asking now, not at
+                        // the next tick, lets this very read outlive it.
+                        probe = heard.elapsed() > pong_wait;
+                    }
+                    Some(Command::Cancel(id)) => {
+                        if self.open.remove(&id).is_some() {
+                            self.send(ws, close(id)).await?;
+                        }
+                    }
+                    None => return Ok(()),
+                },
+                _ = ping.tick() => probe = true,
+                _ = sleep_until(dead_at.unwrap_or_else(Instant::now)), if dead_at.is_some() => {
+                    bail!("no answer to a ping in {pong_wait:?}")
+                }
+            }
+            if probe && dead_at.is_none() {
+                self.send(ws, Message::Ping(Default::default())).await?;
+                dead_at = Some(Instant::now() + pong_wait);
+            }
+        }
+    }
+
+    async fn request(&mut self, ws: &mut Ws, id: u64) -> Result<()> {
+        let Some(sub) = self.open.get_mut(&id) else {
+            return Ok(());
+        };
+        sub.sends += 1;
+        let mut req = vec![json!("REQ"), json!(sub_id(id))];
+        req.extend(sub.filters.iter().cloned());
+        let req = Message::Text(Value::Array(req).to_string().into());
+        self.send(ws, req).await
+    }
+
+    async fn receive(&mut self, ws: &mut Ws, text: &[u8]) -> Result<()> {
+        let Ok(mut message) = serde_json::from_slice::<Vec<Value>>(text) else {
+            return Ok(());
+        };
+        let kind = message.first().and_then(Value::as_str).unwrap_or("");
+        if kind == "NOTICE" {
+            tracing::warn!("relay {} notice: {:?}", self.url, message.get(1));
+            return Ok(());
+        }
+        // Anything else that names no read of ours, the AUTH challenge and
+        // events still in flight after a CLOSE included, is ignored.
+        let Some(id) = message.get(1).and_then(read_id) else {
+            return Ok(());
+        };
+        let Some(sub) = self.open.get_mut(&id) else {
+            return Ok(());
+        };
+        match kind {
+            "EVENT" if message.len() > 2 => {
+                sub.events.push(message.swap_remove(2));
+                if sub.limit.is_none_or(|l| (sub.events.len() as u64) < l) {
+                    return Ok(());
+                }
+            }
+            "EOSE" => {}
+            "CLOSED" => {
+                let reason = message.get(2).and_then(Value::as_str).unwrap_or("");
+                let error = anyhow!("relay {} refused the read: {reason:?}", self.url);
+                self.finish(id, Err(error));
+                return Ok(());
+            }
+            _ => return Ok(()),
+        }
+        let events = std::mem::take(&mut sub.events);
+        self.finish(id, Ok(events));
+        self.send(ws, close(id)).await
+    }
+
+    /// Bounded: a dead peer whose buffers are full would otherwise block every read.
+    async fn send(&self, ws: &mut Ws, message: Message) -> Result<()> {
+        let wait = self.options.pong_wait;
+        match timeout(wait, ws.send(message)).await {
+            Ok(sent) => Ok(sent?),
+            Err(_) => bail!("sending stalled for {wait:?}"),
+        }
+    }
+
+    fn finish(&mut self, id: u64, answer: Result<Vec<Value>>) {
+        if let Some(sub) = self.open.remove(&id) {
+            let _ = sub.reply.send(answer);
+        }
+    }
+
+    /// The socket is gone: fail reads that already had their resend, and keep
+    /// the rest, from scratch, for the next one.
+    fn lost(&mut self, error: &anyhow::Error) {
+        if self.open.is_empty() {
+            tracing::debug!("relay {} connection lost while idle: {error}", self.url);
+            return;
+        }
+        tracing::warn!(
+            "relay {} connection lost with {} reads open: {error}",
+            self.url,
+            self.open.len()
+        );
+        let spent: Vec<u64> = self
+            .open
+            .iter()
+            .filter(|(_, sub)| sub.sends >= MAX_SENDS)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in spent {
+            let error = anyhow!("relay {} connection lost: {error}", self.url);
+            self.finish(id, Err(error));
+        }
+        for sub in self.open.values_mut() {
+            sub.events.clear();
+        }
+    }
+}
+
+fn sub_id(id: u64) -> String {
+    format!("og-{id}")
+}
+
+fn read_id(sub_id: &Value) -> Option<u64> {
+    sub_id.as_str()?.strip_prefix("og-")?.parse().ok()
+}
+
+fn close(id: u64) -> Message {
+    Message::Text(json!(["CLOSE", sub_id(id)]).to_string().into())
 }

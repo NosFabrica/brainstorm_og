@@ -33,7 +33,9 @@ pub async fn healthz(State(st): State<AppState>) -> Response {
             "link_preview": cache_stats(&st.link_preview_cache),
             "robots": cache_stats(&st.robots_cache),
             "host_backoff": cache_stats(&st.host_backoff),
+            "profile": cache_stats(st.profiles.cache()),
         },
+        "relay": st.relay.stats(),
     });
     (StatusCode::OK, axum::Json(body)).into_response()
 }

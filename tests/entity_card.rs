@@ -347,6 +347,55 @@ async fn the_delete_check_is_one_read() {
 }
 
 #[tokio::test]
+async fn pages_share_one_connection_and_the_profiles_they_name() {
+    let mention = format!("hi nostr:{}", nip19::npub_from_hex(BOB).unwrap());
+    let relay = StubRelay::start(vec![
+        note(NOTE, &mention, json!([])),
+        note(OTHER, &mention, json!([])),
+        kind0(ALICE, "alice"),
+        kind0(BOB, "bob"),
+    ])
+    .await;
+    let app = router(&relay, None);
+    let (one, two) = (
+        format!("/e/{}", nevent(NOTE)),
+        format!("/e/{}", nevent(OTHER)),
+    );
+    let ((_, _, one), (_, _, two)) = tokio::join!(get_on(&app, &one), get_on(&app, &two));
+    for body in [one, two] {
+        assert_eq!(meta(&body, "og:title"), "alice on Brainstorm");
+        assert!(meta(&body, "og:description").contains("bob"), "{body}");
+    }
+    get_on(&app, &format!("/p/{BOB}")).await;
+
+    assert_eq!(relay.connections(), 1);
+    let kind0_reads = relay.filters_with("authors");
+    let kind0_reads = kind0_reads.iter().filter(|f| f["kinds"] == json!([0]));
+    assert_eq!(kind0_reads.count(), 2, "alice once, bob once");
+}
+
+#[tokio::test]
+async fn a_refused_delete_check_is_not_taken_for_not_deleted() {
+    let relay = StubRelay::start(vec![
+        note(NOTE, "hello", json!([])),
+        kind0(ALICE, "alice"),
+        event(OTHER, ALICE, 5, "", json!([["e", NOTE]])),
+    ])
+    .await;
+    relay.refuse(Some("#e"));
+    let app = common::router_with(Config {
+        local_relay_url: relay.url.clone(),
+        provisional_ttl_secs: 1,
+        ..common::config()
+    });
+    let uri = format!("/e/{}", nevent(NOTE));
+    assert_eq!(get_on(&app, &uri).await.0, StatusCode::OK);
+    relay.refuse(None);
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    assert_eq!(get_on(&app, &uri).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn a_slow_first_read_and_slow_delete_check_still_draw_the_card() {
     // Worst case: the first read times out, the retry lands, the delete read times out.
     let relay = StubRelay::start(vec![note(NOTE, "hello", json!([])), kind0(ALICE, "alice")]).await;

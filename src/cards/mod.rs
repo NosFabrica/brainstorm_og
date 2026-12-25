@@ -14,7 +14,6 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::data::ProfileMeta;
 use crate::event::Event;
 use crate::nip19::{Entity, Pointer};
 use crate::state::AppState;
@@ -291,12 +290,12 @@ fn answers(entity: &Entity, ev: &Event) -> bool {
 }
 
 async fn fetch_entity(st: &AppState, entity: &Entity) -> Option<Event> {
-    let relay = &st.config.local_relay_url;
-    let events =
-        crate::relay::fetch_events(relay, filter_for(entity), st.config.fetch_timeout_secs)
-            .await
-            .map_err(|e| tracing::warn!("entity read {} on {relay} failed: {e}", entity.key()))
-            .ok()?;
+    let events = st
+        .relay
+        .read(vec![filter_for(entity)])
+        .await
+        .map_err(|e| tracing::warn!("entity read {} failed: {e}", entity.key()))
+        .ok()?;
     events
         .into_iter()
         .filter_map(|v| serde_json::from_value::<Event>(v).ok())
@@ -306,14 +305,15 @@ async fn fetch_entity(st: &AppState, entity: &Entity) -> Option<Event> {
 
 /// Whether the author's kind-5 names the event (`e`) or its address (`a`); `None` if the read failed.
 ///
-/// One REQ with both filters: a relay read is a connection of its own.
+/// One REQ with both filters, so the answer is one subscription and all or nothing.
 async fn is_deleted(st: &AppState, ev: &Event) -> Option<bool> {
-    let relay = &st.config.local_relay_url;
     let mut filters = vec![json!({ "kinds": [5], "authors": [ev.pubkey], "#e": [ev.id] })];
     if let Some(a) = ev.address() {
         filters.push(json!({ "kinds": [5], "authors": [ev.pubkey], "#a": [a] }));
     }
-    let events = crate::relay::fetch_events_matching(relay, filters, st.config.fetch_timeout_secs)
+    let events = st
+        .relay
+        .read(filters)
         .await
         .map_err(|err| tracing::warn!("delete check for {} failed: {err}", ev.id))
         .ok()?;
@@ -340,38 +340,12 @@ pub async fn author(st: &AppState, pubkey: &str) -> Author {
     }
 }
 
-/// Display names for referenced pubkeys in one read. Missing ones are absent.
+/// Display names for referenced pubkeys. Missing ones are absent.
 pub async fn names(st: &AppState, pubkeys: &[String]) -> HashMap<String, String> {
-    if pubkeys.is_empty() {
-        return HashMap::new();
-    }
-    let relay = &st.config.local_relay_url;
-    let filter = json!({ "authors": pubkeys, "kinds": [0] });
-    let events = crate::relay::fetch_events(relay, filter, st.config.fetch_timeout_secs)
+    st.profiles
+        .get_many(pubkeys)
         .await
-        .map_err(|e| tracing::warn!("kind-0 batch on {relay} failed: {e}"))
-        .unwrap_or_default();
-    let mut newest: HashMap<String, (u64, String)> = HashMap::new();
-    for e in events
         .into_iter()
-        .filter_map(|v| serde_json::from_value::<Event>(v).ok())
-    {
-        if e.kind != 0 {
-            continue;
-        }
-        let Some(name) = ProfileMeta::from_kind0_content(&e.content)
-            .ok()
-            .and_then(|m| m.best_name())
-        else {
-            continue;
-        };
-        let pk = e.pubkey.to_lowercase();
-        if newest.get(&pk).is_none_or(|(at, _)| e.created_at > *at) {
-            newest.insert(pk, (e.created_at, name));
-        }
-    }
-    newest
-        .into_iter()
-        .map(|(pk, (_, name))| (pk, name))
+        .filter_map(|(pk, meta)| Some((pk, meta.best_name()?)))
         .collect()
 }

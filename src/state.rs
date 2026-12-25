@@ -29,6 +29,10 @@ pub struct AppState {
     pub fontdb: Arc<fontdb::Database>,
     /// Bundled faces, for measuring text before layout.
     pub metrics: Arc<crate::render::Metrics>,
+    /// Every relay read, over one shared connection.
+    pub relay: crate::relay::RelayClient,
+    /// Kind-0 profiles, shared by cards and the names in note text.
+    pub profiles: crate::profiles::Profiles,
     pub card_cache: Cache<String, Card>,
     /// Pubkey -> follower counts, `None` when the fetch failed. Apart from the
     /// card because only a profile page without a bio uses them.
@@ -115,6 +119,19 @@ impl AppState {
             .context("building tiles client")?;
         let tile_cache = crate::map::tile_cache();
 
+        let relay = crate::relay::RelayClient::new(
+            config.local_relay_url.clone(),
+            crate::relay::RelayOptions::new(
+                Duration::from_secs(config.fetch_timeout_secs),
+                config.relay_max_subscriptions,
+            ),
+        );
+        let profiles = crate::profiles::Profiles::new(
+            relay.clone(),
+            Duration::from_secs(config.profile_cache_ttl_secs),
+            Duration::from_secs(config.provisional_ttl_secs),
+        );
+
         let ttl = Duration::from_secs(config.cache_ttl_secs);
         let card_cache = Cache::builder()
             .max_capacity(config.card_cache_capacity)
@@ -173,6 +190,8 @@ impl AppState {
             tile_cache,
             fontdb: Arc::new(db),
             metrics: Arc::new(metrics),
+            relay,
+            profiles,
             card_cache,
             overview_cache,
             entity_cache,

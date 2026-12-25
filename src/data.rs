@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::nip19::Pointer;
 use crate::state::AppState;
 
-/// Kind-0 profile metadata, from the in-cluster relay. See CONTEXT.md.
+/// Kind-0 profile metadata, from the search relay. See CONTEXT.md.
 #[derive(Clone, Default, Debug)]
 pub struct ProfileMeta {
     pub name: Option<String>,
@@ -273,12 +273,8 @@ async fn fetch_overview(state: &AppState, hex: &str) -> Option<Overview> {
 }
 
 async fn fetch_meta(state: &AppState, hex: &str) -> Option<ProfileMeta> {
-    let relay = &state.config.local_relay_url;
-    let meta = crate::relay::fetch_kind0(relay, hex, state.config.fetch_timeout_secs)
-        .await
-        .map_err(|e| tracing::warn!("kind-0 lookup failed for {hex} on {relay}: {e}"))
-        .ok()?;
-    meta.is_useful().then_some(meta)
+    let meta = state.profiles.get(hex).await?;
+    meta.is_useful().then(|| (*meta).clone())
 }
 
 #[derive(Deserialize)]

@@ -93,7 +93,10 @@ it degrades unfurls back to the generic card rather than breaking anything.
   burst of viewers of one note is one outbound fetch. A successful response
   carries the same `max-age`, so the browser and nginx cache it too.
 - `GET /healthz` → JSON with the loaded font family and face count, plus
-  `entry_count` and `weighted_size` per cache. Cheap enough for a readiness
+  `entry_count` and `weighted_size` per cache, and the relay connection:
+  `connected`, `connections` opened since start (growing with traffic means the
+  socket isn't being kept) and open `subscriptions`. `connected: false` is
+  normal before the first read or after an idle drop. Cheap enough for a readiness
   probe: moka's own figures, read without forcing its housekeeping, so they lag
   slightly rather than costing anything.
 
@@ -121,6 +124,15 @@ with a different audience and is free to look different.
   that is what made the original design slow. The REQ carries
   `"search": "include:spam"`: the relay refuses a read naming no lens, and this
   one is plain recall. `nprofile` relay hints are parsed but never dialled.
+  A profile is kept for `PROFILE_CACHE_TTL_SECS` and shared by profile cards,
+  author strips and the names in note text; one already being fetched is waited
+  for, not asked for again.
+- **Relay connection**: one per process, opened by the first read and kept.
+  Every read is a subscription on it (`src/relay.rs`), at most
+  `RELAY_MAX_SUBSCRIPTIONS` at a time; more queue inside their own
+  `FETCH_TIMEOUT_SECS`. A lost connection is redialled by the reads that need
+  it, each resent once. A read the relay refuses (`CLOSED`) or that loses its
+  connection twice has failed; it is never taken for an empty answer.
 - **Relationship counts**: one call to ORE-02
   `POST {API_BASE_URL}/stats/pubkey` (`{"pubkey": hex}`, the House view), used
   solely for the follower and following numbers in the meta description of a
@@ -185,7 +197,7 @@ than timing out.
 **Stampede protection**: 20 concurrent requests for a pubkey nobody has asked
 for yet complete in 0.66 s wall clock and produce exactly **one** upstream
 lookup — `get_with` coalesces the rest onto the same in-flight load. Without it
-that is 20 relay connections and 20 rasterisations for one card.
+that is 20 relay reads and 20 rasterisations for one card.
 
 Reproduce with the commands in the "Run locally" section against a fresh
 container; the caches are in-memory, so restarting is what resets them.
@@ -198,6 +210,8 @@ container; the caches are in-memory, so restarting is what resets them.
 | `API_BASE_URL` | `http://brainstorm-server:8000` | follower counts (ORE-02 `/stats/pubkey`) |
 | `APP_BASE_URL` | `https://brainstorm.world` | **every** absolute URL we emit |
 | `LOCAL_RELAY_URL` | `wss://search.brainstorm.world` | the only relay queried; must accept NIP-50 `search` (strfry rejects it) |
+| `RELAY_MAX_SUBSCRIPTIONS` | `40` | reads open at once on the relay connection; more queue. Keep under the relay's NIP-11 `max_subscriptions` (50) |
+| `PROFILE_CACHE_TTL_SECS` | `60` | how long a kind-0 is reused across pages; a missing one no longer than `PROVISIONAL_TTL_SECS`; `0` keeps none |
 | `CACHE_MAX_ENTRIES` | `500` | card LRU size |
 | `CACHE_MAX_BYTES` | `67108864` (64 MB) | rendered-PNG LRU cap |
 | `CACHE_TTL_SECS` | `600` | origin re-render interval |

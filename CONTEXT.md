@@ -69,8 +69,30 @@ That relay is the shared search relay (`wss://search.brainstorm.world`), not
 in-cluster neofry or strfry: kind 0 is no longer synced into them. It refuses
 a read that names no lens, so the REQ carries `"search": "include:spam"`: plain
 recall, no ranking, nothing filtered. strfry rejects a `search` key outright,
-so the relay URL can't point back at it. A cache miss is a cross-cluster TLS
-round trip; the fetch timeout and fallback card still apply.
+so the relay URL can't point back at it. A cache miss is a cross-cluster round
+trip; the fetch timeout and fallback card still apply.
+
+### Relay reads share one connection
+
+Each read used to dial, ask and hang up: a note took up to four connections, two
+of them in sequence. Measured against the search relay (2026-12-25), dialling
+took ~290 ms and the read itself ~100 ms, while 20 subscriptions at once on one
+socket all finished within 107 ms. So one task owns one socket and every read is
+a subscription on it.
+
+Reads are not merged into shared REQs: separate subscriptions were as fast, and
+merging would tie one read's limit and failure to another's. The exception is
+kind 0, which is what pages really have in common — many notes name the same few
+people — so profiles are cached and coalesced by pubkey (`src/profiles.rs`).
+Entities and their delete checks have no such cache: `entity_cache` already
+holds the finished card and coalesces its load.
+
+`CLOSED` and a lost connection are errors. They used to end a read as if it were
+complete, so a refused delete check read as "not deleted" and the card of a
+deleted note was cached for the full TTL.
+
+A socket can die silently, and with only one that would stall every page. So a
+read that finds it quiet pings first, and redials within its own timeout.
 
 ### The request `Host` header is never read
 

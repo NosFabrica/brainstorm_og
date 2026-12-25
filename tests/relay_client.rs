@@ -1,0 +1,304 @@
+//! The shared relay connection, against a relay the test drives frame by frame.
+
+use brainstorm_og::relay::{RelayClient, RelayOptions};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
+
+const WAIT: Duration = Duration::from_secs(5);
+
+struct Relay(TcpListener);
+
+struct Socket(WebSocketStream<TcpStream>);
+
+impl Relay {
+    async fn start() -> (Self, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        (Relay(listener), url)
+    }
+
+    async fn accept(&self) -> Socket {
+        let (tcp, _) = timeout(WAIT, self.0.accept())
+            .await
+            .expect("no connection")
+            .unwrap();
+        Socket(tokio_tungstenite::accept_async(tcp).await.unwrap())
+    }
+
+    async fn assert_no_dial(&self) {
+        let dial = timeout(Duration::from_millis(100), self.0.accept()).await;
+        assert!(dial.is_err(), "an unexpected connection");
+    }
+}
+
+impl Socket {
+    /// Next message of `kind`, and its sub id.
+    async fn expect(&mut self, kind: &str) -> (String, Value) {
+        loop {
+            let frame = timeout(WAIT, self.0.next()).await;
+            match frame.unwrap_or_else(|_| panic!("no {kind}")) {
+                Some(Ok(Message::Text(t))) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    assert_eq!(v[0], kind, "{v}");
+                    return (v[1].as_str().unwrap().into(), v[2].clone());
+                }
+                Some(Ok(_)) => continue,
+                other => panic!("wanted {kind}, got {other:?}"),
+            }
+        }
+    }
+
+    async fn assert_quiet(&mut self) {
+        let frame = timeout(Duration::from_millis(100), self.0.next()).await;
+        assert!(frame.is_err(), "unexpected {frame:?}");
+    }
+
+    async fn send(&mut self, v: Value) {
+        self.0
+            .send(Message::Text(v.to_string().into()))
+            .await
+            .unwrap();
+    }
+
+    async fn event(&mut self, sub: &str, content: &str) {
+        self.send(json!(["EVENT", sub, { "content": content }]))
+            .await;
+    }
+
+    async fn eose(&mut self, sub: &str) {
+        self.send(json!(["EOSE", sub])).await;
+    }
+}
+
+fn options(read_ms: u64) -> RelayOptions {
+    RelayOptions::new(Duration::from_millis(read_ms), 40)
+}
+
+type Read = tokio::task::JoinHandle<anyhow::Result<Vec<Value>>>;
+
+/// A read of `ids: [name]`, which is how the test tells REQs apart.
+fn read(client: &RelayClient, name: &str) -> Read {
+    let (client, filter) = (client.clone(), json!({ "ids": [name] }));
+    tokio::spawn(async move { client.read(vec![filter]).await })
+}
+
+async fn contents(read: Read) -> Vec<String> {
+    let events = read.await.unwrap().unwrap();
+    events
+        .iter()
+        .map(|e| e["content"].as_str().unwrap().into())
+        .collect()
+}
+
+#[tokio::test]
+async fn interleaved_reads_share_a_socket_and_get_their_own_events() {
+    let (relay, url) = Relay::start().await;
+    let client = RelayClient::new(url, options(5000));
+    let (a, b) = (read(&client, "a"), read(&client, "b"));
+    let mut ws = relay.accept().await;
+    ws.send(json!(["AUTH", "challenge"])).await;
+
+    let (one, filter) = ws.expect("REQ").await;
+    let (two, _) = ws.expect("REQ").await;
+    assert_ne!(one, two);
+    let (sub_a, sub_b) = if filter["ids"][0] == "a" {
+        (one, two)
+    } else {
+        (two, one)
+    };
+    ws.event(&sub_a, "a1").await;
+    ws.event(&sub_b, "b1").await;
+    ws.event("og-999", "nobody's").await;
+    ws.event(&sub_a, "a2").await;
+    ws.eose(&sub_b).await;
+    assert_eq!(contents(b).await, ["b1"]);
+    assert_eq!(ws.expect("CLOSE").await.0, sub_b);
+    ws.eose(&sub_a).await;
+    assert_eq!(contents(a).await, ["a1", "a2"]);
+    assert_eq!(ws.expect("CLOSE").await.0, sub_a);
+
+    // A later read finds the socket still there.
+    let c = read(&client, "c");
+    let (sub_c, _) = ws.expect("REQ").await;
+    ws.eose(&sub_c).await;
+    assert!(contents(c).await.is_empty());
+    relay.assert_no_dial().await;
+    assert_eq!(client.stats()["connections"], 1);
+    assert_eq!(client.stats()["connected"], true);
+}
+
+#[tokio::test]
+async fn a_limit_ends_the_read_before_eose() {
+    let (relay, url) = Relay::start().await;
+    let client = RelayClient::new(url, options(5000));
+    let c = client.clone();
+    let r = tokio::spawn(async move { c.read(vec![json!({ "limit": 1 })]).await });
+    let mut ws = relay.accept().await;
+    let (sub, _) = ws.expect("REQ").await;
+    ws.event(&sub, "x").await;
+    assert_eq!(contents(r).await, ["x"]);
+    assert_eq!(ws.expect("CLOSE").await.0, sub);
+}
+
+#[tokio::test]
+async fn a_read_nobody_waits_for_is_closed() {
+    let (relay, url) = Relay::start().await;
+    let client = RelayClient::new(url, options(300));
+    let slow = read(&client, "slow");
+    let mut ws = relay.accept().await;
+    let (sub, _) = ws.expect("REQ").await;
+    let error = slow.await.unwrap().unwrap_err().to_string();
+    assert!(error.contains("timed out"), "{error}");
+    assert_eq!(ws.expect("CLOSE").await.0, sub);
+
+    let dropped = read(&client, "dropped");
+    let (sub, _) = ws.expect("REQ").await;
+    dropped.abort();
+    assert_eq!(ws.expect("CLOSE").await.0, sub);
+    assert_eq!(client.stats()["subscriptions"], 0);
+}
+
+#[tokio::test]
+async fn a_refused_read_is_an_error_not_an_empty_answer() {
+    let (relay, url) = Relay::start().await;
+    let client = RelayClient::new(url, options(5000));
+    let r = read(&client, "a");
+    let mut ws = relay.accept().await;
+    let (sub, _) = ws.expect("REQ").await;
+    ws.event(&sub, "partial").await;
+    ws.send(json!(["CLOSED", sub, "error: busy"])).await;
+    let error = r.await.unwrap().unwrap_err().to_string();
+    assert!(error.contains("error: busy"), "{error}");
+    ws.assert_quiet().await; // the relay closed it; no CLOSE from us
+}
+
+#[tokio::test]
+async fn reads_open_when_the_socket_drops_start_over_on_a_new_one() {
+    let (relay, url) = Relay::start().await;
+    let client = RelayClient::new(url, options(5000));
+    let r = read(&client, "a");
+    let mut ws = relay.accept().await;
+    let (sub, _) = ws.expect("REQ").await;
+    ws.event(&sub, "x").await;
+    drop(ws);
+
+    let mut ws = relay.accept().await;
+    let (sub, _) = ws.expect("REQ").await;
+    ws.event(&sub, "x").await;
+    ws.eose(&sub).await;
+    assert_eq!(contents(r).await, ["x"]); // once, not twice
+}
+
+#[tokio::test]
+async fn a_second_drop_fails_the_read() {
+    let (relay, url) = Relay::start().await;
+    let client = RelayClient::new(url, options(5000));
+    let r = read(&client, "a");
+    for _ in 0..2 {
+        let mut ws = relay.accept().await;
+        ws.expect("REQ").await;
+    }
+    let error = r.await.unwrap().unwrap_err().to_string();
+    assert!(error.contains("connection lost"), "{error}");
+    relay.assert_no_dial().await;
+}
+
+#[tokio::test]
+async fn an_idle_drop_is_redialled_only_by_the_next_read() {
+    let (relay, url) = Relay::start().await;
+    let client = RelayClient::new(url, options(5000));
+    for _ in 0..2 {
+        let r = read(&client, "a");
+        let mut ws = relay.accept().await;
+        let (sub, _) = ws.expect("REQ").await;
+        ws.eose(&sub).await;
+        assert!(contents(r).await.is_empty());
+        ws.expect("CLOSE").await;
+        drop(ws);
+        relay.assert_no_dial().await;
+    }
+}
+
+#[tokio::test]
+async fn a_read_on_a_silently_dead_socket_still_succeeds() {
+    let (relay, url) = Relay::start().await;
+    let client = RelayClient::new(
+        url,
+        RelayOptions {
+            pong_wait: Duration::from_millis(200),
+            ..options(5000)
+        },
+    );
+    let r = read(&client, "a");
+    let mut dead = relay.accept().await;
+    let (sub, _) = dead.expect("REQ").await;
+    dead.eose(&sub).await;
+    r.await.unwrap().unwrap();
+    // From here `dead` is open but never read, so it answers no ping.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let r = read(&client, "b");
+    let mut ws = relay.accept().await;
+    let (sub, _) = ws.expect("REQ").await;
+    ws.event(&sub, "b").await;
+    ws.eose(&sub).await;
+    assert_eq!(contents(r).await, ["b"]);
+}
+
+#[tokio::test]
+async fn an_idle_socket_is_pinged() {
+    let (relay, url) = Relay::start().await;
+    let client = RelayClient::new(
+        url,
+        RelayOptions {
+            ping_every: Duration::from_millis(50),
+            ..options(5000)
+        },
+    );
+    let r = read(&client, "a");
+    let mut ws = relay.accept().await;
+    let (sub, _) = ws.expect("REQ").await;
+    ws.eose(&sub).await;
+    r.await.unwrap().unwrap();
+    ws.expect("CLOSE").await;
+    let frame = timeout(WAIT, ws.0.next()).await.unwrap();
+    assert!(matches!(frame, Some(Ok(Message::Ping(_)))), "{frame:?}");
+}
+
+#[tokio::test]
+async fn reads_past_the_cap_wait_for_a_slot() {
+    let (relay, url) = Relay::start().await;
+    let client = RelayClient::new(url, RelayOptions::new(WAIT, 2));
+    let reads: Vec<_> = ["a", "b", "c"].map(|n| read(&client, n)).into();
+    let mut ws = relay.accept().await;
+    let (first, _) = ws.expect("REQ").await;
+    let (second, _) = ws.expect("REQ").await;
+    ws.assert_quiet().await;
+    ws.eose(&first).await;
+    // The slot is given up before the next REQ takes it, on the wire too.
+    assert_eq!(ws.expect("CLOSE").await.0, first);
+    let (third, _) = ws.expect("REQ").await;
+    ws.eose(&second).await;
+    ws.eose(&third).await;
+    for r in reads {
+        r.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_unreachable_relay_fails_reads_at_once() {
+    let client = RelayClient::new("ws://127.0.0.1:1", options(5000));
+    for _ in 0..2 {
+        let error = timeout(Duration::from_secs(2), client.read(vec![json!({})]))
+            .await
+            .expect("waited out the timeout")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("connecting to"), "{error}");
+    }
+}
