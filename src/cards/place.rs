@@ -496,7 +496,7 @@ mod tests {
                 meta: read(&fanshop(), PLACES).unwrap().1,
                 body: Arc::new(p),
             },
-            delete_unknown: false,
+            unsure: false,
         }
         .version("e1")
     }

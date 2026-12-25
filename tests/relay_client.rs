@@ -133,19 +133,6 @@ async fn interleaved_reads_share_a_socket_and_get_their_own_events() {
 }
 
 #[tokio::test]
-async fn a_limit_ends_the_read_before_eose() {
-    let (relay, url) = Relay::start().await;
-    let client = RelayClient::new(url, options(5000));
-    let c = client.clone();
-    let r = tokio::spawn(async move { c.read(vec![json!({ "limit": 1 })]).await });
-    let mut ws = relay.accept().await;
-    let (sub, _) = ws.expect("REQ").await;
-    ws.event(&sub, "x").await;
-    assert_eq!(contents(r).await, ["x"]);
-    assert_eq!(ws.expect("CLOSE").await.0, sub);
-}
-
-#[tokio::test]
 async fn a_read_nobody_waits_for_is_closed() {
     let (relay, url) = Relay::start().await;
     let client = RelayClient::new(url, options(300));
@@ -178,23 +165,63 @@ async fn a_refused_read_is_an_error_not_an_empty_answer() {
 }
 
 #[tokio::test]
-async fn a_partial_notice_marks_the_reads_it_may_be_about() {
+async fn a_partial_notice_speaks_for_the_reads_after_it() {
     let (relay, url) = Relay::start().await;
-    let client = RelayClient::new(url, options(5000));
+    let client = RelayClient::new(
+        url,
+        RelayOptions {
+            partial_for: Duration::from_millis(300),
+            ..options(5000)
+        },
+    );
     let a = read(&client, "a");
     let mut ws = relay.accept().await;
     let (sub, _) = ws.expect("REQ").await;
-    ws.send(json!(["NOTICE", "partial: index unreachable"]))
-        .await;
-    ws.eose(&sub).await;
-    assert!(a.await.unwrap().unwrap().partial);
-    ws.expect("CLOSE").await;
-
-    let b = read(&client, "b");
-    let (sub, _) = ws.expect("REQ").await;
     ws.send(json!(["NOTICE", "something else"])).await;
     ws.eose(&sub).await;
-    assert!(!b.await.unwrap().unwrap().partial, "it outlived its read");
+    assert!(!a.await.unwrap().unwrap().partial);
+    ws.expect("CLOSE").await;
+
+    for (pause, notice, partial) in [(0, true, true), (0, false, true), (400, false, false)] {
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+        let r = read(&client, "b");
+        let (sub, _) = ws.expect("REQ").await;
+        // The event first, as the relay sends it: it must not end the read.
+        ws.event(&sub, "x").await;
+        if notice {
+            ws.send(json!(["NOTICE", "partial: index unreachable"]))
+                .await;
+        }
+        ws.eose(&sub).await;
+        let answer = r.await.unwrap().unwrap();
+        assert_eq!((answer.events.len(), answer.partial), (1, partial));
+        ws.expect("CLOSE").await;
+    }
+}
+
+#[tokio::test]
+async fn a_failed_dial_answers_for_the_reads_right_after() {
+    let (relay, url) = Relay::start().await;
+    let client = RelayClient::new(url, options(5000));
+    let r = read(&client, "a");
+    drop(relay.0.accept().await.unwrap()); // no handshake: the dial fails
+    assert!(r.await.unwrap().is_err());
+    for _ in 0..50 {
+        assert!(client.read(vec![json!({})]).await.is_err());
+    }
+    relay.assert_no_dial().await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let r = read(&client, "b");
+    let mut ws = relay.accept().await;
+    let (sub, _) = ws.expect("REQ").await;
+    ws.eose(&sub).await;
+    assert!(contents(r).await.is_empty());
+}
+
+#[tokio::test]
+async fn no_subscriptions_allowed_still_means_one() {
+    let client = RelayClient::new("ws://127.0.0.1:1", RelayOptions::new(WAIT, 0));
+    assert!(client.read(vec![json!({})]).await.is_err());
 }
 
 #[tokio::test]
@@ -273,8 +300,8 @@ async fn a_read_on_a_silently_dead_socket_still_succeeds() {
     let (sub, _) = dead.expect("REQ").await;
     dead.eose(&sub).await;
     r.await.unwrap().unwrap();
-    // From here `dead` is open but never read, so it answers no ping.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // From here `dead` is open but never read, so it answers no ping. It was
+    // heard only just now, which must not count for anything.
 
     let r = read(&client, "b");
     let mut ws = relay.accept().await;

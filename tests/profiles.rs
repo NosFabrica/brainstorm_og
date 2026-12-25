@@ -112,9 +112,9 @@ async fn a_failed_read_is_not_remembered() {
     relay.stall("authors", 1);
     let p = profiles(&relay, 60_000, 60_000);
     let found = p.get_many(std::slice::from_ref(&a)).await;
-    assert!(found.profiles.is_empty() && found.failed);
+    assert!(found.profiles.is_empty() && found.unsure);
     let found = p.get_many(&[a]).await;
-    assert!(found.profiles.len() == 1 && !found.failed);
+    assert!(found.profiles.len() == 1 && !found.unsure);
 }
 
 #[tokio::test]
@@ -148,10 +148,17 @@ async fn a_profile_that_turns_up_is_kept_like_any_other() {
 async fn a_profile_absent_from_a_partial_answer_is_not_taken_for_missing() {
     let a = hex('a');
     let relay = StubRelay::start(vec![kind0(&a, "alice")]).await;
-    relay.set_partial(true);
+    relay.set_partial(Some("authors"));
     let p = profiles(&relay, 60_000, 60_000);
     let found = p.get_many(std::slice::from_ref(&a)).await;
-    assert!(found.profiles.is_empty() && found.failed);
-    relay.set_partial(false);
-    assert!(p.get(&a).await.is_some());
+    assert!(found.profiles.is_empty() && found.unsure);
+    // Not announced again, on this connection, and no less partial.
+    let found = p.get_many(std::slice::from_ref(&a)).await;
+    assert!(found.profiles.is_empty() && found.unsure);
+    relay.set_partial(None);
+    let found = p.get_many(&[a]).await;
+    assert!(
+        found.profiles.len() == 1 && found.unsure,
+        "maybe not the newest"
+    );
 }

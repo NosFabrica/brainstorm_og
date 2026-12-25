@@ -208,14 +208,9 @@ async fn image(
     draw: impl Future<Output = anyhow::Result<Png>>,
 ) -> Response {
     let cache_key = format!("{key}:{version}");
-    if let Some(png) = st.png_cache.get(&cache_key).await {
-        return image_response(st, png, settled);
-    }
-    match draw.await {
-        Ok(png) => {
-            st.png_cache.insert(cache_key, png.clone()).await;
-            image_response(st, png, settled)
-        }
+    // One draw at a time per version: a burst waits for the first.
+    match st.png_cache.try_get_with(cache_key, draw).await {
+        Ok(png) => image_response(st, png, settled),
         Err(e) => {
             tracing::warn!("render failed for {key}: {e}");
             render_failed(st).await

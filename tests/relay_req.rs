@@ -29,6 +29,9 @@ async fn kind0_req_names_a_lens_and_returns_the_profile() {
         ))
         .await
         .unwrap();
+        ws.send(Message::Text(json!(["EOSE", req[1]]).to_string().into()))
+            .await
+            .unwrap();
         req
     });
 

@@ -344,11 +344,68 @@ async fn an_unreadable_note_is_not_reported_as_missing() {
     let (status, cache, _) = get_on(&app, &uri).await;
     assert_eq!((status, &*cache), (StatusCode::NOT_FOUND, "no-store"));
     relay.refuse(None);
-    relay.set_partial(true);
+    relay.set_partial(Some("ids"));
     let (status, cache, _) = get_on(&app, &uri).await;
     assert_eq!((status, &*cache), (StatusCode::NOT_FOUND, "no-store"));
-    relay.set_partial(false);
+    relay.set_partial(None);
     assert_eq!(get_on(&app, &uri).await.0, StatusCode::OK);
+}
+
+/// A page on a relay whose first partial answer, and only notice, went to
+/// another page.
+async fn after_an_earlier_partial_answer(
+    relay: &StubRelay,
+    key: &'static str,
+    page: &str,
+) -> Router {
+    let app = common::router_with(Config {
+        app_base_url: APP.into(),
+        local_relay_url: relay.url.clone(),
+        provisional_ttl_secs: 1,
+        ..common::config()
+    });
+    relay.set_partial(Some("ids"));
+    get_on(&app, &format!("/e/{}", nevent(OTHER))).await;
+    relay.set_partial(Some(key));
+    assert_eq!(get_on(&app, page).await.0, StatusCode::OK);
+    relay.set_partial(None);
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    app
+}
+
+#[tokio::test]
+async fn a_partial_delete_check_is_not_taken_for_not_deleted() {
+    let relay = StubRelay::start(vec![
+        note(NOTE, "hello", json!([])),
+        kind0(ALICE, "alice"),
+        event(OTHER, ALICE, 5, "", json!([["e", NOTE]])),
+    ])
+    .await;
+    let page = format!("/e/{}", nevent(NOTE));
+    let app = after_an_earlier_partial_answer(&relay, "#e", &page).await;
+    assert_eq!(relay.connections(), 1);
+    assert_eq!(get_on(&app, &page).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn what_a_partial_answer_finds_may_have_a_newer_version() {
+    let post = |title: &str, at: u64| {
+        let tags = json!([["d", "post"], ["title", title]]);
+        let mut e = event(NOTE, ALICE, 30023, "body", tags);
+        e["created_at"] = json!(at);
+        e
+    };
+    let relay = StubRelay::start(vec![post("Old", 1), kind0(ALICE, "alice")]).await;
+    let id = Entity::Address {
+        kind: 30023,
+        pubkey: ALICE.into(),
+        d: "post".into(),
+    };
+    let page = format!("/e/{}", id.canonical());
+    let app = after_an_earlier_partial_answer(&relay, "none", &page).await;
+    relay.push(post("New", 2));
+    let (_, _, body) = get_on(&app, &page).await;
+    assert!(meta(&body, "og:title").contains("New"), "{body}");
 }
 
 #[tokio::test]

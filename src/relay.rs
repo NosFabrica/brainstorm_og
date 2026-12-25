@@ -23,7 +23,7 @@ use futures_util::{future::select_ok, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
@@ -37,6 +37,10 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// if the connection under it goes away.
 const MAX_SENDS: u8 = 2;
 
+/// After a failed dial, how long reads fail at once instead of dialling again.
+/// Under the entity retry pause, so that retry gets a dial of its own.
+const DIAL_BACKOFF: Duration = Duration::from_secs(1);
+
 #[derive(Clone, Debug)]
 pub struct RelayOptions {
     /// Whole budget of one read: dialling and any resend included.
@@ -49,6 +53,9 @@ pub struct RelayOptions {
     /// Silence after a ping that means the socket is dead. Well under
     /// `read_timeout`, so a read that lands on a dead one still has time to redial.
     pub pong_wait: Duration,
+    /// How long one `partial:` notice speaks for. The search relay sends it once
+    /// per connection in this time, however many reads it answers in part.
+    pub partial_for: Duration,
 }
 
 impl RelayOptions {
@@ -58,6 +65,7 @@ impl RelayOptions {
             max_subscriptions,
             ping_every: Duration::from_secs(25),
             pong_wait: read_timeout / 2,
+            partial_for: Duration::from_secs(10 * 60),
         }
     }
 }
@@ -66,8 +74,8 @@ impl RelayOptions {
 #[derive(Debug, Default)]
 pub struct Answer {
     pub events: Vec<Value>,
-    /// The relay said it may be holding events back, so what is absent here
-    /// may still exist.
+    /// The relay may be holding events back: one that is absent here may still
+    /// exist, and one that is here may have a newer version.
     pub partial: bool,
 }
 
@@ -99,6 +107,28 @@ struct Lane {
 struct Stats {
     connected: AtomicUsize,
     connections: AtomicU64,
+    /// While set and ahead, answers are partial. Shared by all connections: it
+    /// is the relay's index that is out, not one socket.
+    partial_until: Mutex<Option<Instant>>,
+    /// Why the last dial failed, and until when that answers for new reads.
+    unreachable: Mutex<Option<(Instant, String)>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Stats {
+    fn partial(&self) -> bool {
+        lock(&self.partial_until).is_some_and(|until| Instant::now() < until)
+    }
+
+    /// The last dial's failure, while it is too fresh to try again.
+    fn unreachable(&self) -> Option<String> {
+        let unreachable = lock(&self.unreachable);
+        let (until, why) = unreachable.as_ref()?;
+        (Instant::now() < *until).then(|| why.clone())
+    }
 }
 
 enum Command {
@@ -109,9 +139,7 @@ enum Command {
 
 struct Subscription {
     filters: Vec<Value>,
-    /// Ends the read early, when a `limit` is the whole question.
-    limit: Option<u64>,
-    answer: Answer,
+    events: Vec<Value>,
     sends: u8,
     reply: oneshot::Sender<Result<Answer>>,
     slot: OwnedSemaphorePermit,
@@ -130,7 +158,9 @@ impl Drop for CancelOnDrop {
 }
 
 impl RelayClient {
-    pub fn new(url: impl Into<String>, options: RelayOptions) -> Self {
+    pub fn new(url: impl Into<String>, mut options: RelayOptions) -> Self {
+        // With no slot, no connection would ever have room.
+        options.max_subscriptions = options.max_subscriptions.max(1);
         RelayClient {
             inner: Arc::new(Inner {
                 url: url.into(),
@@ -161,17 +191,15 @@ impl RelayClient {
         for f in &mut filters {
             f["search"] = json!("include:spam");
         }
-        let limit = match filters.as_slice() {
-            [only] => only.get("limit").and_then(Value::as_u64),
-            _ => None,
-        };
+        if let Some(why) = self.inner.stats.unreachable() {
+            bail!("{why}");
+        }
         let (task, slot) = self.lane();
         let id = self.inner.next_id.fetch_add(1, Relaxed);
         let (reply, answer) = oneshot::channel();
         let subscription = Subscription {
             filters,
-            limit,
-            answer: Answer::default(),
+            events: Vec::new(),
             sends: 0,
             reply,
             slot,
@@ -188,7 +216,7 @@ impl RelayClient {
     /// The first lane with room, or a new one. Spawned here, not in `new`, so
     /// building the client needs no runtime.
     fn lane(&self) -> (mpsc::UnboundedSender<Command>, OwnedSemaphorePermit) {
-        let mut lanes = self.lanes();
+        let mut lanes = lock(&self.inner.lanes);
         // A task only ends early by panicking; its lane is no use after that.
         lanes.retain(|lane| !lane.task.is_closed());
         loop {
@@ -202,17 +230,11 @@ impl RelayClient {
         }
     }
 
-    fn lanes(&self) -> MutexGuard<'_, Vec<Lane>> {
-        self.inner
-            .lanes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
     fn spawn_lane(&self, spare: bool) -> Lane {
         let (task, inbox) = mpsc::unbounded_channel();
+        let slots = Arc::new(Semaphore::new(self.inner.options.max_subscriptions));
         let connection = Connection {
-            spare,
+            spare: spare.then(|| (Arc::downgrade(&self.inner), slots.clone())),
             url: self.inner.url.clone(),
             options: self.inner.options.clone(),
             stats: self.inner.stats.clone(),
@@ -220,10 +242,7 @@ impl RelayClient {
             open: HashMap::new(),
         };
         tokio::spawn(connection.run());
-        Lane {
-            task,
-            slots: Arc::new(Semaphore::new(self.inner.options.max_subscriptions)),
-        }
+        Lane { task, slots }
     }
 
     /// For `/healthz`: connections open now, and ever opened. The latter growing
@@ -231,7 +250,7 @@ impl RelayClient {
     pub fn stats(&self) -> Value {
         let max = self.inner.options.max_subscriptions;
         let taken = |lane: &Lane| max.saturating_sub(lane.slots.available_permits());
-        let subscriptions: usize = self.lanes().iter().map(taken).sum();
+        let subscriptions: usize = lock(&self.inner.lanes).iter().map(taken).sum();
         json!({
             "connected": self.inner.stats.connected.load(Relaxed),
             "connections": self.inner.stats.connections.load(Relaxed),
@@ -251,8 +270,9 @@ enum End {
 
 /// The task's side: the socket and what is open on it.
 struct Connection {
-    /// Not the first: closes when idle.
-    spare: bool,
+    /// Set on all but the first, which go when idle: the client to leave, and
+    /// this lane's slots.
+    spare: Option<(Weak<Inner>, Arc<Semaphore>)>,
     url: String,
     options: RelayOptions,
     stats: Arc<Stats>,
@@ -266,6 +286,9 @@ impl Connection {
             // No reads, no socket: a relay that hangs up on idle clients is
             // redialled when someone asks, not in a loop.
             while self.open.is_empty() {
+                if self.retire() {
+                    return;
+                }
                 match self.inbox.recv().await {
                     Some(Command::Read(id, sub)) => self.open.insert(id, sub),
                     Some(Command::Cancel(_)) => continue,
@@ -289,10 +312,26 @@ impl Connection {
         }
     }
 
-    /// Open a socket while still taking commands. A failure answers the reads
-    /// that were waiting for this dial; later ones get a dial of their own.
+    /// Take a spare lane off the client, unless a read is on its way to it.
+    /// Slots are taken under the same lock, so one free of them stays free.
+    fn retire(&self) -> bool {
+        let Some((client, slots)) = &self.spare else {
+            return false;
+        };
+        let Some(client) = client.upgrade() else {
+            return true;
+        };
+        let mut lanes = lock(&client.lanes);
+        let idle = slots.available_permits() == self.options.max_subscriptions;
+        if idle {
+            lanes.retain(|lane| !Arc::ptr_eq(&lane.slots, slots));
+        }
+        idle
+    }
+
+    /// Open a socket while still taking commands. A failure answers every read
+    /// waiting here, and new ones for a moment after.
     async fn dial(&mut self) -> Result<Ws, End> {
-        let waiting: Vec<u64> = self.open.keys().copied().collect();
         let url = self.url.clone();
         let read_timeout = self.options.read_timeout;
         let connect = timeout(read_timeout, connect(&url, read_timeout / 4));
@@ -308,10 +347,16 @@ impl Connection {
             }
         };
         let error = match result {
-            Ok(Ok(ws)) => return Ok(ws),
+            Ok(Ok(ws)) => {
+                *lock(&self.stats.unreachable) = None;
+                return Ok(ws);
+            }
             Ok(Err(e)) => anyhow!("connecting to {url}: {e}"),
             Err(_) => anyhow!("connecting to {url} timed out"),
         };
+        let until = Instant::now() + DIAL_BACKOFF;
+        *lock(&self.stats.unreachable) = Some((until, error.to_string()));
+        let waiting: Vec<u64> = self.open.keys().copied().collect();
         for id in waiting {
             self.finish(id, Err(anyhow!("{error}")));
         }
@@ -337,7 +382,6 @@ impl Connection {
         } = self.options;
         let mut ping = interval_at(Instant::now() + ping_every, ping_every);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut heard = Instant::now();
         let mut used = Instant::now();
         // Set while a ping is unanswered: when to give the socket up.
         let mut dead_at: Option<Instant> = None;
@@ -353,7 +397,6 @@ impl Connection {
             tokio::select! {
                 frame = ws.next() => {
                     let Some(frame) = frame else { bail!("connection ended") };
-                    heard = Instant::now();
                     dead_at = None;
                     match frame? {
                         Message::Text(t) => self.receive(ws, t.as_bytes()).await?,
@@ -367,9 +410,10 @@ impl Connection {
                         self.open.insert(id, sub);
                         used = Instant::now();
                         self.request(ws, id).await?;
-                        // A socket can die without a word. Asking now, not at
-                        // the next tick, lets this very read outlive it.
-                        probe = heard.elapsed() > pong_wait;
+                        // A socket can die without a word, however recently it
+                        // was heard. Asking now, not at the next tick, lets
+                        // this very read outlive it.
+                        probe = true;
                     }
                     Some(Command::Cancel(id)) => {
                         if self.open.remove(&id).is_some() {
@@ -380,7 +424,7 @@ impl Connection {
                 },
                 // A read already in the inbox stays there for the next dial.
                 _ = ping.tick() => {
-                    if self.spare && self.open.is_empty() && used.elapsed() >= ping_every {
+                    if self.spare.is_some() && self.open.is_empty() && used.elapsed() >= ping_every {
                         return Ok(End::Idle);
                     }
                     probe = true;
@@ -416,12 +460,10 @@ impl Connection {
             let text = message.get(1).and_then(Value::as_str).unwrap_or("");
             tracing::warn!("relay {} notice: {text:?}", self.url);
             // The search relay's word for "part of my index is unreachable". It
-            // comes before the EOSE but names no subscription, so every open
-            // read is suspect.
+            // names no subscription and isn't repeated for the reads after it.
             if text.starts_with("partial:") {
-                for sub in self.open.values_mut() {
-                    sub.answer.partial = true;
-                }
+                let until = Instant::now() + self.options.partial_for;
+                *lock(&self.stats.partial_until) = Some(until);
             }
             return Ok(());
         }
@@ -435,13 +477,8 @@ impl Connection {
         };
         match kind {
             "EVENT" if message.len() > 2 => {
-                sub.answer.events.push(message.swap_remove(2));
-                if sub
-                    .limit
-                    .is_none_or(|l| (sub.answer.events.len() as u64) < l)
-                {
-                    return Ok(());
-                }
+                sub.events.push(message.swap_remove(2));
+                return Ok(());
             }
             "EOSE" => {}
             "CLOSED" => {
@@ -452,8 +489,9 @@ impl Connection {
             }
             _ => return Ok(()),
         }
-        let answer = std::mem::take(&mut sub.answer);
-        self.finish(id, Ok(answer));
+        let events = std::mem::take(&mut sub.events);
+        let partial = self.stats.partial();
+        self.finish(id, Ok(Answer { events, partial }));
         self.send(ws, close(id)).await
     }
 
@@ -497,7 +535,7 @@ impl Connection {
             self.finish(id, Err(error));
         }
         for sub in self.open.values_mut() {
-            sub.answer = Answer::default();
+            sub.events.clear();
         }
     }
 }
@@ -529,4 +567,28 @@ fn read_id(sub_id: &Value) -> Option<u64> {
 
 fn close(id: u64) -> Message {
     Message::Text(json!(["CLOSE", sub_id(id)]).to_string().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn spare_lanes_are_removed_when_idle() {
+        // Listening, never answering: every read holds its slot.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let client = RelayClient::new(url, RelayOptions::new(Duration::from_millis(200), 1));
+        let lanes = || lock(&client.inner.lanes).len();
+        let reads = futures_util::future::join_all((0..5).map(|_| client.read(vec![json!({})])));
+        let watch = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            lanes()
+        };
+        let (reads, during) = tokio::join!(reads, watch);
+        assert!(reads.iter().all(Result::is_err));
+        assert_eq!(during, 5);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(lanes(), 1);
+    }
 }

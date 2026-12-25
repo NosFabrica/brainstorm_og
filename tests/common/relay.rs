@@ -5,7 +5,7 @@
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
@@ -23,8 +23,9 @@ pub struct StubRelay {
     refused: Arc<Mutex<Option<&'static str>>>,
     /// REQs for this kind likewise.
     refused_kind: Arc<Mutex<Option<u32>>>,
-    /// Answer nothing but the search relay's "partial" notice and EOSE.
-    partial: Arc<AtomicBool>,
+    /// Reads mentioning this key find nothing, and the "partial" notice is sent
+    /// for the first of them on a connection, as the search relay does.
+    partial: Arc<Mutex<Option<&'static str>>>,
 }
 
 impl StubRelay {
@@ -54,6 +55,7 @@ impl StubRelay {
                             json!(["AUTH", "challenge"]).to_string().into(),
                         ))
                         .await;
+                    let mut told = false;
                     while let Some(Ok(frame)) = ws.next().await {
                         // Pings are answered by the library.
                         let Message::Text(req) = frame else {
@@ -76,8 +78,15 @@ impl StubRelay {
                             let _ = ws.send(Message::Text(closed.to_string().into())).await;
                             continue;
                         }
-                        if r.partial.load(Ordering::Relaxed) {
-                            for m in [json!(["NOTICE", "partial: some"]), json!(["EOSE", sub])] {
+                        let partial = *r.partial.lock().unwrap();
+                        if partial.is_some_and(|k| filters.iter().any(|f| f.get(k).is_some())) {
+                            let notice = json!(["NOTICE", "partial: some"]);
+                            let said = std::mem::replace(&mut told, true);
+                            for m in (!said)
+                                .then_some(notice)
+                                .into_iter()
+                                .chain([json!(["EOSE", sub])])
+                            {
                                 let _ = ws.send(Message::Text(m.to_string().into())).await;
                             }
                             continue;
@@ -116,9 +125,9 @@ impl StubRelay {
         self.stalls.lock().unwrap().insert(key, times);
     }
 
-    /// Hold every event back, and say so.
-    pub fn set_partial(&self, on: bool) {
-        self.partial.store(on, Ordering::Relaxed);
+    /// Hold back what reads mentioning `key` would find; `None` stops.
+    pub fn set_partial(&self, key: Option<&'static str>) {
+        *self.partial.lock().unwrap() = key;
     }
 
     /// Refuse REQs mentioning `key`; `None` stops refusing.

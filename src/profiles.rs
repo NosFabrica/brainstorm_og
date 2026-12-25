@@ -21,8 +21,13 @@ use crate::relay::RelayClient;
 /// Relays accept megabytes of kind-0 content, so the cache is bounded by size.
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 
-/// `None`: the relay answered and has no usable kind-0.
-type Entry = Option<Arc<ProfileMeta>>;
+#[derive(Clone)]
+pub struct Entry {
+    /// `None`: the relay answered and has no usable kind-0.
+    meta: Option<Arc<ProfileMeta>>,
+    /// From a partial answer, so there may be a newer one.
+    unsure: bool,
+}
 /// What one REQ found, or `None` if it failed. A pubkey the relay could not
 /// answer for is left out.
 type Batch = Shared<BoxFuture<'static, Option<Arc<HashMap<String, Entry>>>>>;
@@ -39,8 +44,9 @@ pub struct Profiles {
 pub struct Found {
     /// By lowercase pubkey. One the relay doesn't have is absent.
     pub profiles: HashMap<String, Arc<ProfileMeta>>,
-    /// A read failed or was partial, so an absent one may exist after all.
-    pub failed: bool,
+    /// A read failed or was partial: an absent one may exist after all, or one
+    /// that is here have a newer version.
+    pub unsure: bool,
 }
 
 struct Expiry {
@@ -50,16 +56,27 @@ struct Expiry {
 
 impl moka::Expiry<String, Entry> for Expiry {
     fn expire_after_create(&self, _: &String, entry: &Entry, _: Instant) -> Option<Duration> {
-        Some(if entry.is_some() {
+        Some(if entry.meta.is_some() && !entry.unsure {
             self.found
         } else {
             self.missing
         })
     }
+
+    /// The new entry's own time: moka's default would keep the old one's.
+    fn expire_after_update(
+        &self,
+        key: &String,
+        entry: &Entry,
+        now: Instant,
+        _left: Option<Duration>,
+    ) -> Option<Duration> {
+        self.expire_after_create(key, entry, now)
+    }
 }
 
 fn weight(pubkey: &str, entry: &Entry) -> u32 {
-    let fields = entry.as_ref().map_or(0, |m| {
+    let fields = entry.meta.as_ref().map_or(0, |m| {
         [&m.name, &m.display_name, &m.picture, &m.about, &m.nip05]
             .into_iter()
             .flatten()
@@ -88,7 +105,7 @@ impl Profiles {
         }
     }
 
-    pub fn cache(&self) -> &Cache<String, Option<Arc<ProfileMeta>>> {
+    pub fn cache(&self) -> &Cache<String, Entry> {
         &self.cache
     }
 
@@ -103,28 +120,29 @@ impl Profiles {
     /// Whatever is neither cached nor on its way is asked for in one REQ.
     pub async fn get_many(&self, pubkeys: &[String]) -> Found {
         let mut profiles = HashMap::new();
-        let mut failed = false;
+        let mut unsure = false;
         let mut absent = Vec::new();
+        let mut entries = Vec::new();
         for key in pubkeys.iter().map(|pk| pk.to_lowercase()) {
             match self.cache.get(&key).await {
-                Some(Some(meta)) => {
-                    profiles.insert(key, meta);
-                }
-                Some(None) => {}
+                Some(entry) => entries.push((key, entry)),
                 None if absent.contains(&key) => {}
                 None => absent.push(key),
             }
         }
         for (key, batch) in self.join_or_start(absent) {
             match batch.await.as_ref().and_then(|b| b.get(&key)) {
-                Some(Some(meta)) => {
-                    profiles.insert(key, meta.clone());
-                }
-                Some(None) => {}
-                None => failed = true,
+                Some(entry) => entries.push((key, entry.clone())),
+                None => unsure = true,
             }
         }
-        Found { profiles, failed }
+        for (key, entry) in entries {
+            unsure |= entry.unsure;
+            if let Some(meta) = entry.meta {
+                profiles.insert(key, meta);
+            }
+        }
+        Found { profiles, unsure }
     }
 
     /// The read each key is on, starting one for those that have none.
@@ -196,8 +214,14 @@ async fn load(
     let mut newest = newest_profiles(answer.events);
     let entries: HashMap<String, Entry> = keys
         .iter()
-        .map(|key| (key.clone(), newest.remove(key).map(Arc::new)))
-        .filter(|(_, entry)| entry.is_some() || !answer.partial)
+        .map(|key| {
+            let entry = Entry {
+                meta: newest.remove(key).map(Arc::new),
+                unsure: answer.partial,
+            };
+            (key.clone(), entry)
+        })
+        .filter(|(_, entry)| entry.meta.is_some() || !entry.unsure)
         .collect();
     // Before `landing` drops, so there is no moment when a profile is in neither.
     for (key, entry) in &entries {

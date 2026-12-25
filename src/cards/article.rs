@@ -300,7 +300,7 @@ mod tests {
                 },
                 body: Arc::new(a),
             },
-            delete_unknown: false,
+            unsure: false,
         }
     }
 

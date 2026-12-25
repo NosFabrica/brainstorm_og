@@ -24,7 +24,9 @@ description, image, site name, read from that page's Open Graph tags. The
 inverse of an unfurl. Served at `/link-preview`. _Avoid_: unfurl (wrong
 direction), card (that's the share card).
 
-**Provisional card**: one assembled without a kind-0. Short TTL so it
+**Provisional card**: one the relay may yet correct: assembled without a kind-0,
+with mentioned names or the delete check unread, or from a partial answer that
+may lack a newer version. Short TTL so it
 self-corrects rather than pinning a name-less card.
 
 **Skipped card**: no card is drawn for an entity (not found, nothing to draw,
@@ -72,7 +74,7 @@ recall, no ranking, nothing filtered. strfry rejects a `search` key outright,
 so the relay URL can't point back at it. A cache miss is a cross-cluster round
 trip; the fetch timeout and fallback card still apply.
 
-### Relay reads share one connection
+### Relay reads share connections
 
 Each read used to dial, ask and hang up: a note took up to four connections, two
 of them in sequence. Measured against the search relay (2026-12-25), dialling
@@ -83,7 +85,11 @@ a subscription on it.
 The relay caps subscriptions per connection (50; we use 40). With a relay
 answering in 1 s, one socket finished 120 of 400 concurrent reads before they
 timed out. So a read that finds every connection full opens another, with no
-limit on how many, and the extra ones close once idle.
+limit on how many, and the extra ones close once idle. A failed dial answers new
+reads for 1 s, so an unreachable relay is not dialled once per read.
+
+Every read of a connection waits on its dial, so one still silent after a
+quarter of `FETCH_TIMEOUT_SECS` (1 s by default) is raced by a second.
 
 Reads are not merged into shared REQs: separate subscriptions were as fast, and
 merging would tie one read's limit and failure to another's. The exception is
@@ -97,11 +103,16 @@ complete, so a refused delete check read as "not deleted" and the card of a
 deleted note was cached for the full TTL.
 
 The relay also answers from a partly unreachable index, with a `partial:` NOTICE
-before the EOSE. The NOTICE names no subscription, so every read open on that
-connection counts as partial: what it found stands, what it lacks is unknown.
+before the EOSE. It names no subscription and is sent once per connection per
+ten minutes (`PartialNotice.kt` in vespa-relay), so on a kept connection only
+the first such read is announced. One notice therefore marks every read on every
+connection partial for ten minutes: what is absent is unknown, and an
+addressable event or kind-0 that is found may have a newer version. After the
+relay recovers this over-marks for a while, which costs only short TTLs.
 
 A socket can die silently, and with only one that would stall every page. So a
-read that finds it quiet pings first, and redials within its own timeout.
+read sends a ping along, and redials within its own timeout if nothing at all
+comes back.
 
 ### The request `Host` header is never read
 

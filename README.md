@@ -133,8 +133,9 @@ with a different audience and is free to look different.
   `RELAY_MAX_SUBSCRIPTIONS` are all taken, the next read opens another
   connection, as many as the load needs; the extra ones close once idle. A lost connection is redialled by the reads that need
   it, each resent once. A read the relay refuses (`CLOSED`) or that loses its
-  connection twice has failed; it is never taken for an empty answer. When the
-  relay says an answer may be partial, what is absent from it is unknown, not missing.
+  connection twice has failed; it is never taken for an empty answer. For ten
+  minutes after the relay says its answers may be partial, what is absent from
+  one is unknown, not missing, and cards made from them are provisional.
 - **Relationship counts**: one call to ORE-02
   `POST {API_BASE_URL}/stats/pubkey` (`{"pubkey": hex}`, the House view), used
   solely for the follower and following numbers in the meta description of a

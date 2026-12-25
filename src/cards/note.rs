@@ -124,11 +124,11 @@ pub async fn build(st: &AppState, ev: &Event) -> Result<Built, Skip> {
         }
     }
     wanted.truncate(16);
-    let (mut author, (names, names_failed)) =
+    let (mut author, (names, names_unsure)) =
         tokio::join!(super::author(st, &ev.pubkey), super::names(st, &wanted));
     // Drawn with an npub where a name may exist: as short-lived as a card
     // whose author is unknown.
-    author.provisional |= names_failed;
+    author.provisional |= names_unsure;
     let name_of = |pk: &str| names.get(pk).cloned();
 
     let image = first_image(ev);
@@ -433,7 +433,7 @@ mod tests {
                     image: None,
                 }),
             },
-            delete_unknown: false,
+            unsure: false,
         }
     }
 

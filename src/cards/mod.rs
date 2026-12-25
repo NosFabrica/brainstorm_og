@@ -143,13 +143,14 @@ pub struct Built {
 pub struct EntityCard {
     pub entity: Entity,
     pub built: Built,
-    /// The delete check failed, so a delete may yet show up.
-    pub delete_unknown: bool,
+    /// The relay couldn't vouch for the event: a delete, or a newer version of
+    /// an addressable one, may yet show up.
+    pub unsure: bool,
 }
 
 impl EntityCard {
     pub fn provisional(&self) -> bool {
-        self.delete_unknown || self.built.author.as_ref().is_some_and(|a| a.provisional)
+        self.unsure || self.built.author.as_ref().is_some_and(|a| a.provisional)
     }
 
     /// `?v=`: what the card draws plus the render epoch. CONTEXT.md.
@@ -257,8 +258,8 @@ pub async fn get(st: &AppState, entity: &Entity) -> Outcome {
 }
 
 async fn load(st: &AppState, entity: &Entity) -> Outcome {
-    let ev = match fetch_entity(st, entity).await {
-        Ok(ev) => ev,
+    let (ev, partial) = match fetch_entity(st, entity).await {
+        Ok(found) => found,
         Err(_) => {
             tokio::time::sleep(Duration::from_millis(st.config.entity_retry_delay_ms)).await;
             fetch_entity(st, entity).await?
@@ -274,7 +275,8 @@ async fn load(st: &AppState, entity: &Entity) -> Outcome {
     card.map(|built| EntityCard {
         entity: entity.clone(),
         built,
-        delete_unknown: deleted.is_none(),
+        // An id names one event for good; an address, its newest version.
+        unsure: deleted.is_none() || (partial && matches!(entity, Entity::Address { .. })),
     })
 }
 
@@ -298,8 +300,9 @@ fn answers(entity: &Entity, ev: &Event) -> bool {
     }
 }
 
-/// The event, `NotFound`, or `Unavailable` when the relay couldn't tell.
-async fn fetch_entity(st: &AppState, entity: &Entity) -> Result<Event, Skip> {
+/// The event and whether the answer was partial; `NotFound`; or `Unavailable`
+/// when the relay couldn't tell.
+async fn fetch_entity(st: &AppState, entity: &Entity) -> Result<(Event, bool), Skip> {
     let answer = st.relay.read(vec![filter_for(entity)]).await.map_err(|e| {
         tracing::warn!("entity read {} failed: {e}", entity.key());
         Skip::Unavailable
@@ -310,6 +313,7 @@ async fn fetch_entity(st: &AppState, entity: &Entity) -> Result<Event, Skip> {
         .filter_map(|v| serde_json::from_value::<Event>(v).ok())
         .filter(|ev| answers(entity, ev))
         .max_by_key(|ev| ev.created_at)
+        .map(|ev| (ev, answer.partial))
         .ok_or(if answer.partial {
             Skip::Unavailable
         } else {
@@ -374,7 +378,8 @@ pub async fn author(st: &AppState, pubkey: &str) -> Author {
     }
 }
 
-/// Display names for referenced pubkeys, and whether any read failed. Missing
+/// Display names for referenced pubkeys, and whether the relay may have
+/// others. Missing
 /// ones are absent.
 pub async fn names(st: &AppState, pubkeys: &[String]) -> (HashMap<String, String>, bool) {
     let found = st.profiles.get_many(pubkeys).await;
@@ -383,5 +388,5 @@ pub async fn names(st: &AppState, pubkeys: &[String]) -> (HashMap<String, String
         .into_iter()
         .filter_map(|(pk, meta)| Some((pk, meta.best_name()?)))
         .collect();
-    (names, found.failed)
+    (names, found.unsure)
 }
