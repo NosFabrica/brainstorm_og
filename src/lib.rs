@@ -6,6 +6,7 @@ pub mod link_preview;
 pub mod map;
 pub mod net;
 pub mod nip19;
+pub mod profiles;
 pub mod relay;
 pub mod render;
 pub mod routes;

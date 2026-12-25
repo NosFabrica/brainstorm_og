@@ -40,7 +40,8 @@ it degrades unfurls back to the generic card rather than breaking anything.
   `height`. A note that is only an image is not skipped: it unfurls as that
   image, with no description. Read from the search relay by id or coordinate,
   one retry after `ENTITY_RETRY_DELAY_MS` on a miss. Skipped (404) when not
-  found (`max-age=60`, remembered for `NOT_FOUND_TTL_SECS`), NSFW, deleted by
+  found (`max-age=60`, remembered for `NOT_FOUND_TTL_SECS`), unreadable because
+  the relay failed (`no-store`, remembered for at most 5 s), NSFW, deleted by
   its author, or empty after stripping (no text and no image). Loads run in
   their own task, so one whose caller gave up (nginx's include stops waiting at
   5 s) still finishes and is cached. A failed delete check still draws the card
@@ -58,7 +59,7 @@ it degrades unfurls back to the generic card rather than breaking anything.
   because the page's title names a person's browser tab.
 - `GET /og/{id}.png?v={hash}` → 1200×630 PNG profile card. A `nevent`/`note`/
   `naddr` here gets the entity card, as at `/og/e/`.
-- `GET /og/e/{id}.png?v={hash}` → 1200×630 PNG entity card; cached per entity.
+- `GET /og/e/{id}.png?v={hash}` → 1200×630 PNG entity card; cached per version.
   The one pages advertise. An image-only note's card draws its image.
 - `GET /link-preview?url={absolute http(s) url}` → JSON `{code, message, data}`
   describing **someone else's** page: the inverse direction from the routes
@@ -93,7 +94,10 @@ it degrades unfurls back to the generic card rather than breaking anything.
   burst of viewers of one note is one outbound fetch. A successful response
   carries the same `max-age`, so the browser and nginx cache it too.
 - `GET /healthz` → JSON with the loaded font family and face count, plus
-  `entry_count` and `weighted_size` per cache. Cheap enough for a readiness
+  `entry_count` and `weighted_size` per cache, and the relay
+  connections: `connected` now, `connections` opened since start (growing with
+  steady traffic means they aren't being kept) and open `subscriptions`.
+  `connected: 0` is normal before the first read or after an idle drop. Cheap enough for a readiness
   probe: moka's own figures, read without forcing its housekeeping, so they lag
   slightly rather than costing anything.
 
@@ -121,6 +125,17 @@ with a different audience and is free to look different.
   that is what made the original design slow. The REQ carries
   `"search": "include:spam"`: the relay refuses a read naming no lens, and this
   one is plain recall. `nprofile` relay hints are parsed but never dialled.
+  A profile is kept for `PROFILE_CACHE_TTL_SECS` and shared by profile cards,
+  author strips and the names in note text; one already being fetched is waited
+  for, not asked for again.
+- **Relay connection**: one per process, opened by the first read and kept.
+  Every read is a subscription on it (`src/relay.rs`). When its
+  `RELAY_MAX_SUBSCRIPTIONS` are all taken, the next read opens another
+  connection, as many as the load needs; the extra ones close once idle. A lost connection is redialled by the reads that need
+  it, each resent once. A read the relay refuses (`CLOSED`) or that loses its
+  connection twice has failed; it is never taken for an empty answer. For ten
+  minutes after the relay says its answers may be partial, what is absent from
+  one is unknown, not missing, and cards made from them are provisional.
 - **Relationship counts**: one call to ORE-02
   `POST {API_BASE_URL}/stats/pubkey` (`{"pubkey": hex}`, the House view), used
   solely for the follower and following numbers in the meta description of a
@@ -142,6 +157,10 @@ card draws — name, picture, nip05 — plus `RENDER_EPOCH`. The HTML is served 
 a short `max-age` and the image with a long immutable one, so a changed avatar
 produces a new image URL within minutes, while already-shared messages keep the
 card that was true when they were shared. Old `?v=` URLs stay valid forever.
+
+An image is `immutable` only when its URL carries the current hash and nothing
+in it is missing. An old or absent `?v=`, a provisional card, or an avatar, note
+picture or map that could not be fetched gets `PROVISIONAL_TTL_SECS` instead.
 
 Counts and scores are deliberately **not** hashed: they move constantly and the
 card doesn't draw them, so including them would mint a new URL for a
@@ -185,7 +204,7 @@ than timing out.
 **Stampede protection**: 20 concurrent requests for a pubkey nobody has asked
 for yet complete in 0.66 s wall clock and produce exactly **one** upstream
 lookup — `get_with` coalesces the rest onto the same in-flight load. Without it
-that is 20 relay connections and 20 rasterisations for one card.
+that is 20 relay reads and 20 rasterisations for one card.
 
 Reproduce with the commands in the "Run locally" section against a fresh
 container; the caches are in-memory, so restarting is what resets them.
@@ -198,11 +217,13 @@ container; the caches are in-memory, so restarting is what resets them.
 | `API_BASE_URL` | `http://brainstorm-server:8000` | follower counts (ORE-02 `/stats/pubkey`) |
 | `APP_BASE_URL` | `https://brainstorm.world` | **every** absolute URL we emit |
 | `LOCAL_RELAY_URL` | `wss://search.brainstorm.world` | the only relay queried; must accept NIP-50 `search` (strfry rejects it) |
+| `RELAY_MAX_SUBSCRIPTIONS` | `40` | reads open at once per relay connection; more open another. Keep under the relay's NIP-11 `max_subscriptions` (50) |
+| `PROFILE_CACHE_TTL_SECS` | `60` | how long a kind-0 is reused across pages; `0` keeps none |
 | `CACHE_MAX_ENTRIES` | `500` | card LRU size |
 | `CACHE_MAX_BYTES` | `67108864` (64 MB) | rendered-PNG LRU cap |
 | `CACHE_TTL_SECS` | `600` | origin re-render interval |
-| `PROVISIONAL_TTL_SECS` | `60` | TTL when no kind-0 was found, and for failed counts |
-| `NOT_FOUND_TTL_SECS` | `15` | how long an entity the relay lacks is remembered as missing; `0` never |
+| `PROVISIONAL_TTL_SECS` | `60` | TTL of a card without a kind-0, or whose mentioned names or delete check could not be read, of an image missing a picture, and of failed counts |
+| `NOT_FOUND_TTL_SECS` | `15` | how long an entity or kind-0 the relay lacks is remembered as missing; `0` never |
 | `IMG_PROXY_PATH` | `/img` | the UI's imgproxy under `APP_BASE_URL`, for an entity's own picture; set empty to advertise originals |
 | `HTML_CACHE_MAX_AGE` | `300` | meta HTML `Cache-Control` |
 | `IMAGE_CACHE_MAX_AGE` | `31536000` | card `Cache-Control`, immutable |
@@ -225,7 +246,7 @@ container; the caches are in-memory, so restarting is what resets them.
 | `ROBOTS_CACHE_CAPACITY` | `4096` | origins whose robots.txt is held |
 | `ROBOTS_TIMEOUT_SECS` | `2` | robots.txt fetch; stays under the page timeout |
 | `RENDER_EPOCH` | build commit (`GIT_SHA`), else crate version | salt for `?v=`; set to force re-render |
-| `MAX_CONCURRENT_RENDERS` | `32` | in-flight card renders; queues past this |
+| `MAX_CONCURRENT_RENDERS` | `8` | in-flight card renders; queues past this |
 | `ASSETS_DIR` | `assets` | bundled fonts |
 | `FONT_FAMILY` | `Figtree` | must match a family in `ASSETS_DIR` |
 | `PLACE_CONCEPT` | UI's `views.place` (`39998:b83a…:food-and-drink-places`) | DList items (39999/9999) with this `z` get a place card |

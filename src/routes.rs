@@ -5,11 +5,12 @@ use axum::{
 };
 use bytes::Bytes;
 use serde::Deserialize;
+use std::future::Future;
 
 use crate::cards::{self, EntityCard, Skip};
 use crate::data::{self, Card, ShortTarget};
 use crate::nip19::{self, Entity, Pointer};
-use crate::render;
+use crate::render::{self, Png};
 use crate::state::AppState;
 
 pub async fn healthz(State(st): State<AppState>) -> Response {
@@ -33,7 +34,9 @@ pub async fn healthz(State(st): State<AppState>) -> Response {
             "link_preview": cache_stats(&st.link_preview_cache),
             "robots": cache_stats(&st.robots_cache),
             "host_backoff": cache_stats(&st.host_backoff),
+            "profile": cache_stats(st.profiles.cache()),
         },
+        "relay": st.relay.stats(),
     });
     (StatusCode::OK, axum::Json(body)).into_response()
 }
@@ -138,14 +141,20 @@ async fn entity_page(st: &AppState, entity: &Entity, form: Form) -> Response {
     }
 }
 
-/// A skipped card: not-found may just be new so is short-lived; the rest cache like a card.
+/// A skipped card: not-found may just be new so is short-lived, an unanswered
+/// read isn't cached at all; the rest cache like a card.
 fn skipped(st: &AppState, skip: Skip) -> Response {
     let mut headers = HeaderMap::new();
     let max_age = match skip {
-        Skip::NotFound => 60,
-        _ => st.config.cache_ttl_secs,
+        Skip::NotFound => Some(60),
+        Skip::Unavailable => None,
+        _ => Some(st.config.cache_ttl_secs),
     };
-    set_cache(&mut headers, &format!("public, max-age={max_age}"));
+    let cache = match max_age {
+        Some(secs) => format!("public, max-age={secs}"),
+        None => "no-store".into(),
+    };
+    set_cache(&mut headers, &cache);
     (StatusCode::NOT_FOUND, headers).into_response()
 }
 
@@ -157,11 +166,10 @@ fn unknown_code() -> Response {
     (StatusCode::NOT_FOUND, headers).into_response()
 }
 
-/// `?v=` is the content hash. Never read; it exists so a changed card gets a
-/// different URL.
+/// `?v=` is the content hash: a changed card gets a different URL. Any value
+/// gets the current card; it only decides how long the answer may be kept.
 #[derive(Deserialize)]
 pub struct ImageQuery {
-    #[allow(dead_code)]
     v: Option<String>,
 }
 
@@ -171,33 +179,41 @@ pub struct ImageQuery {
 pub async fn og_image(
     State(st): State<AppState>,
     Path(id): Path<String>,
-    Query(_q): Query<ImageQuery>,
+    Query(q): Query<ImageQuery>,
 ) -> Response {
     let id = id.strip_suffix(".png").unwrap_or(&id).to_string();
     let pointer = match nip19::decode(&id) {
         Ok(p) => p,
         Err(_) => match nip19::decode_entity(&id) {
-            Ok(entity) => return entity_image(&st, &entity).await,
+            Ok(entity) => return entity_image(&st, &entity, q.v).await,
             Err(_) => return bad_id(),
         },
     };
 
-    if let Some(cached) = st.png_cache.get(&pointer.hex).await {
-        return image_response(&st, cached);
-    }
-
     let card = data::get_card(&st, &pointer).await;
-    match render::render_card(&st, &card).await {
-        Ok(bytes) => {
-            let bytes = Bytes::from(bytes);
-            st.png_cache
-                .insert(pointer.hex.clone(), bytes.clone())
-                .await;
-            image_response(&st, bytes)
-        }
+    let version = card.version(&st.config.render_epoch);
+    let settled = !card.provisional && q.v.as_deref() == Some(&version);
+    let draw = render::render_card(&st, &card);
+    image(&st, &pointer.hex, &version, settled, draw).await
+}
+
+/// The PNG for one version of a card, drawn on a miss. Keyed on the version
+/// too: a card that healed or changed must not be answered with the old
+/// picture, least of all under its new, immutable URL.
+async fn image(
+    st: &AppState,
+    key: &str,
+    version: &str,
+    settled: bool,
+    draw: impl Future<Output = anyhow::Result<Png>>,
+) -> Response {
+    let cache_key = format!("{key}:{version}");
+    // One draw at a time per version: a burst waits for the first.
+    match st.png_cache.try_get_with(cache_key, draw).await {
+        Ok(png) => image_response(st, png, settled),
         Err(e) => {
-            tracing::warn!("render failed for {}: {e}", pointer.hex);
-            render_failed(&st).await
+            tracing::warn!("render failed for {key}: {e}");
+            render_failed(st).await
         }
     }
 }
@@ -215,39 +231,28 @@ async fn render_failed(st: &AppState) -> Response {
     }
 }
 
-/// `/og/e/{id}.png` — an entity card. The PNG cache keys on the entity.
+/// `/og/e/{id}.png` — an entity card.
 pub async fn og_entity_image(
     State(st): State<AppState>,
     Path(id): Path<String>,
-    Query(_q): Query<ImageQuery>,
+    Query(q): Query<ImageQuery>,
 ) -> Response {
     let id = id.strip_suffix(".png").unwrap_or(&id);
     let Ok(entity) = nip19::decode_entity(id) else {
         return bad_id();
     };
-    entity_image(&st, &entity).await
+    entity_image(&st, &entity, q.v).await
 }
 
-async fn entity_image(st: &AppState, entity: &Entity) -> Response {
-    let key = entity.key();
-    if let Some(cached) = st.png_cache.get(&key).await {
-        return image_response(st, cached);
-    }
+async fn entity_image(st: &AppState, entity: &Entity, v: Option<String>) -> Response {
     let card = match cards::get(st, entity).await {
         Ok(card) => card,
         Err(skip) => return skipped(st, skip),
     };
-    match render::render_entity(st, &card).await {
-        Ok(bytes) => {
-            let bytes = Bytes::from(bytes);
-            st.png_cache.insert(key, bytes.clone()).await;
-            image_response(st, bytes)
-        }
-        Err(e) => {
-            tracing::warn!("render failed for {key}: {e}");
-            render_failed(st).await
-        }
-    }
+    let version = card.version(&st.config.render_epoch);
+    let settled = !card.provisional() && v.as_deref() == Some(&version);
+    let draw = render::render_entity(st, &card);
+    image(st, &entity.key(), &version, settled, draw).await
 }
 
 /// A malformed id never becomes valid, so caches may absorb the retry.
@@ -263,17 +268,21 @@ fn png_headers() -> HeaderMap {
     headers
 }
 
-fn image_response(st: &AppState, bytes: Bytes) -> Response {
+/// Immutable only when the URL's hash is this card's, and the card has all it
+/// draws: anything else (an old link, a relay or avatar that didn't answer) may
+/// look different next time.
+fn image_response(st: &AppState, png: Png, settled: bool) -> Response {
     let mut headers = png_headers();
-    // Immutable: the URL carries a content hash, so this mapping never changes.
-    set_cache(
-        &mut headers,
-        &format!(
+    let cache = if settled && png.complete {
+        format!(
             "public, max-age={}, immutable",
             st.config.image_cache_max_age
-        ),
-    );
-    (headers, bytes).into_response()
+        )
+    } else {
+        format!("public, max-age={}", st.config.provisional_ttl_secs)
+    };
+    set_cache(&mut headers, &cache);
+    (headers, png.bytes).into_response()
 }
 
 /// The profile page `/p/{id}` and a profile `/s/{code}` return.

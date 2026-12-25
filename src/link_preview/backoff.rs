@@ -31,6 +31,18 @@ impl moka::Expiry<String, Duration> for UntilAsked {
     ) -> Option<Duration> {
         Some(*value)
     }
+
+    /// Asked again while already waiting. moka's default would keep the first
+    /// deadline; the later of the two is the one that respects both.
+    fn expire_after_update(
+        &self,
+        _key: &String,
+        value: &Duration,
+        _now: std::time::Instant,
+        left: Option<Duration>,
+    ) -> Option<Duration> {
+        Some(left.map_or(*value, |left| left.max(*value)))
+    }
 }
 
 pub fn store(capacity: u64) -> BackoffCache {
@@ -95,5 +107,19 @@ mod tests {
             UntilAsked.expire_after_create(&String::new(), &asked, std::time::Instant::now()),
             Some(asked)
         );
+    }
+
+    #[tokio::test]
+    async fn a_longer_pause_replaces_a_shorter_one_and_not_the_reverse() {
+        let ms = Duration::from_millis;
+        for (first, second) in [(50, 400), (400, 50)] {
+            let hosts = store(10);
+            hosts.insert("h".into(), ms(first)).await;
+            hosts.insert("h".into(), ms(second)).await;
+            tokio::time::sleep(ms(150)).await;
+            assert!(hosts.get("h").await.is_some(), "{first} then {second}");
+            tokio::time::sleep(ms(400)).await;
+            assert!(hosts.get("h").await.is_none(), "{first} then {second}");
+        }
     }
 }

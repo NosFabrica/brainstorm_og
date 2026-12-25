@@ -476,7 +476,7 @@ mod tests {
                 },
                 body: Arc::new(event(e).unwrap()),
             },
-            delete_unknown: false,
+            unsure: false,
         }
         .version("e1")
     }

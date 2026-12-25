@@ -1,9 +1,11 @@
 //! The kind-0 REQ as the search relay sees it. That relay refuses a read naming
 //! no lens, so the filter must carry `include:spam`.
 
-use brainstorm_og::relay::fetch_kind0;
+use brainstorm_og::profiles::Profiles;
+use brainstorm_og::relay::{RelayClient, RelayOptions};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -21,16 +23,24 @@ async fn kind0_req_names_a_lens_and_returns_the_profile() {
             panic!("no REQ");
         };
         let req: Value = serde_json::from_str(&req).unwrap();
-        let event = json!({ "kind": 0, "pubkey": HEX, "content": "{\"name\":\"fiatjaf\"}" });
+        let event = json!({ "id": "e".repeat(64), "kind": 0, "pubkey": HEX, "content": "{\"name\":\"fiatjaf\"}" });
         ws.send(Message::Text(
             json!(["EVENT", req[1], event]).to_string().into(),
         ))
         .await
         .unwrap();
+        ws.send(Message::Text(json!(["EOSE", req[1]]).to_string().into()))
+            .await
+            .unwrap();
         req
     });
 
-    let meta = fetch_kind0(&url, HEX, 2).await.unwrap();
+    let client = RelayClient::new(url, RelayOptions::new(Duration::from_secs(2), 40));
+    let minute = Duration::from_secs(60);
+    let meta = Profiles::new(client, minute, minute)
+        .get(HEX)
+        .await
+        .unwrap();
     let req = relay.await.unwrap();
 
     assert_eq!(meta.name.as_deref(), Some("fiatjaf"));

@@ -14,7 +14,6 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::data::ProfileMeta;
 use crate::event::Event;
 use crate::nip19::{Entity, Pointer};
 use crate::state::AppState;
@@ -24,6 +23,8 @@ use crate::state::AppState;
 pub enum Skip {
     /// Not on the relay (after one retry). Short-lived: it may just be new.
     NotFound,
+    /// The relay didn't say (after one retry). Not a fact about the entity.
+    Unavailable,
     Nsfw,
     Deleted,
     /// Found, but nothing to draw.
@@ -142,13 +143,14 @@ pub struct Built {
 pub struct EntityCard {
     pub entity: Entity,
     pub built: Built,
-    /// The delete check failed, so a delete may yet show up.
-    pub delete_unknown: bool,
+    /// The relay couldn't vouch for the event: a delete, or a newer version of
+    /// an addressable one, may yet show up.
+    pub unsure: bool,
 }
 
 impl EntityCard {
     pub fn provisional(&self) -> bool {
-        self.delete_unknown || self.built.author.as_ref().is_some_and(|a| a.provisional)
+        self.unsure || self.built.author.as_ref().is_some_and(|a| a.provisional)
     }
 
     /// `?v=`: what the card draws plus the render epoch. CONTEXT.md.
@@ -183,6 +185,10 @@ async fn build(st: &AppState, ev: &Event) -> Result<Built, Skip> {
     }
 }
 
+/// How long a failed load answers for its entity: enough that a page's visitors
+/// don't each wait out a relay outage, gone soon after it ends.
+const UNAVAILABLE_TTL: Duration = Duration::from_secs(5);
+
 /// Per-entry TTL: provisional cards die young, a not-found younger still,
 /// settled cards and skips cache normally.
 pub struct OutcomeExpiry {
@@ -201,6 +207,7 @@ impl moka::Expiry<String, Outcome> for OutcomeExpiry {
         Some(match v {
             Ok(card) if card.provisional() => self.provisional,
             Err(Skip::NotFound) => self.not_found,
+            Err(Skip::Unavailable) => self.not_found.min(UNAVAILABLE_TTL),
             _ => self.normal,
         })
     }
@@ -228,10 +235,12 @@ pub async fn get(st: &AppState, entity: &Entity) -> Outcome {
                         .await
                         .unwrap_or_else(|_| {
                             tracing::warn!("entity {} hit the deadline", e.key());
-                            Err(Skip::NotFound)
+                            Err(Skip::Unavailable)
                         });
                 match outcome {
-                    Err(Skip::NotFound) if !remember_missing => Err(()),
+                    Err(skip @ (Skip::NotFound | Skip::Unavailable)) if !remember_missing => {
+                        Err(skip)
+                    }
                     other => Ok(other),
                 }
             }
@@ -239,21 +248,21 @@ pub async fn get(st: &AppState, entity: &Entity) -> Outcome {
         s.entity_cache
             .try_get_with(key, load)
             .await
-            .unwrap_or(Err(Skip::NotFound))
+            .unwrap_or_else(|skip| Err(*skip))
     })
     .await
     .unwrap_or_else(|err| {
         tracing::warn!("entity load for {} failed: {err}", entity.key());
-        Err(Skip::NotFound)
+        Err(Skip::Unavailable)
     })
 }
 
 async fn load(st: &AppState, entity: &Entity) -> Outcome {
-    let ev = match fetch_entity(st, entity).await {
-        Some(ev) => ev,
-        None => {
+    let (ev, partial) = match fetch_entity(st, entity).await {
+        Ok(found) => found,
+        Err(_) => {
             tokio::time::sleep(Duration::from_millis(st.config.entity_retry_delay_ms)).await;
-            fetch_entity(st, entity).await.ok_or(Skip::NotFound)?
+            fetch_entity(st, entity).await?
         }
     };
     if ev.is_nsfw() {
@@ -266,7 +275,8 @@ async fn load(st: &AppState, entity: &Entity) -> Outcome {
     card.map(|built| EntityCard {
         entity: entity.clone(),
         built,
-        delete_unknown: deleted.is_none(),
+        // An id names one event for good; an address, its newest version.
+        unsure: deleted.is_none() || (partial && matches!(entity, Entity::Address { .. })),
     })
 }
 
@@ -290,38 +300,66 @@ fn answers(entity: &Entity, ev: &Event) -> bool {
     }
 }
 
-async fn fetch_entity(st: &AppState, entity: &Entity) -> Option<Event> {
-    let relay = &st.config.local_relay_url;
-    let events =
-        crate::relay::fetch_events(relay, filter_for(entity), st.config.fetch_timeout_secs)
-            .await
-            .map_err(|e| tracing::warn!("entity read {} on {relay} failed: {e}", entity.key()))
-            .ok()?;
-    events
+/// The event and whether the answer was partial; `NotFound`; or `Unavailable`
+/// when the relay couldn't tell.
+async fn fetch_entity(st: &AppState, entity: &Entity) -> Result<(Event, bool), Skip> {
+    let answer = st.relay.read(vec![filter_for(entity)]).await.map_err(|e| {
+        tracing::warn!("entity read {} failed: {e}", entity.key());
+        Skip::Unavailable
+    })?;
+    answer
+        .events
         .into_iter()
         .filter_map(|v| serde_json::from_value::<Event>(v).ok())
         .filter(|ev| answers(entity, ev))
         .max_by_key(|ev| ev.created_at)
+        .map(|ev| (ev, answer.partial))
+        .ok_or(if answer.partial {
+            Skip::Unavailable
+        } else {
+            Skip::NotFound
+        })
 }
 
-/// Whether the author's kind-5 names the event (`e`) or its address (`a`); `None` if the read failed.
+/// Whether the author's kind-5 names the event (`e`) or its address (`a`); `None` if the relay couldn't tell.
 ///
-/// One REQ with both filters: a relay read is a connection of its own.
+/// One REQ with both filters, so the answer is one subscription and all or nothing.
 async fn is_deleted(st: &AppState, ev: &Event) -> Option<bool> {
-    let relay = &st.config.local_relay_url;
     let mut filters = vec![json!({ "kinds": [5], "authors": [ev.pubkey], "#e": [ev.id] })];
     if let Some(a) = ev.address() {
         filters.push(json!({ "kinds": [5], "authors": [ev.pubkey], "#a": [a] }));
     }
-    let events = crate::relay::fetch_events_matching(relay, filters, st.config.fetch_timeout_secs)
+    let answer = st
+        .relay
+        .read(filters)
         .await
         .map_err(|err| tracing::warn!("delete check for {} failed: {err}", ev.id))
         .ok()?;
-    Some(events.iter().any(|e| {
-        e.get("pubkey")
-            .and_then(Value::as_str)
-            .is_some_and(|pk| pk.eq_ignore_ascii_case(&ev.pubkey))
-    }))
+    let deleted = answer
+        .events
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<Event>(v).ok())
+        .any(|del| deletes(&del, ev));
+    (deleted || !answer.partial).then_some(deleted)
+}
+
+/// NIP-09: an `e` deletes that event; an `a` deletes the versions up to the
+/// delete's own date, so an article published again after it is back.
+fn deletes(del: &Event, ev: &Event) -> bool {
+    let names = |tag: &str, value: &str| {
+        del.tags_named(tag)
+            .filter_map(|v| v.first())
+            .any(|v| v.eq_ignore_ascii_case(value))
+    };
+    del.kind == 5
+        && del.pubkey.eq_ignore_ascii_case(&ev.pubkey)
+        && (names("e", &ev.id)
+            || del.created_at >= ev.created_at
+                && ev.address().is_some_and(|address| {
+                    del.tags_named("a")
+                        .filter_map(|v| v.first())
+                        .any(|a| *a == address)
+                }))
 }
 
 /// The author strip, through the profile card path and its cache.
@@ -340,38 +378,15 @@ pub async fn author(st: &AppState, pubkey: &str) -> Author {
     }
 }
 
-/// Display names for referenced pubkeys in one read. Missing ones are absent.
-pub async fn names(st: &AppState, pubkeys: &[String]) -> HashMap<String, String> {
-    if pubkeys.is_empty() {
-        return HashMap::new();
-    }
-    let relay = &st.config.local_relay_url;
-    let filter = json!({ "authors": pubkeys, "kinds": [0] });
-    let events = crate::relay::fetch_events(relay, filter, st.config.fetch_timeout_secs)
-        .await
-        .map_err(|e| tracing::warn!("kind-0 batch on {relay} failed: {e}"))
-        .unwrap_or_default();
-    let mut newest: HashMap<String, (u64, String)> = HashMap::new();
-    for e in events
+/// Display names for referenced pubkeys, and whether the relay may have
+/// others. Missing
+/// ones are absent.
+pub async fn names(st: &AppState, pubkeys: &[String]) -> (HashMap<String, String>, bool) {
+    let found = st.profiles.get_many(pubkeys).await;
+    let names = found
+        .profiles
         .into_iter()
-        .filter_map(|v| serde_json::from_value::<Event>(v).ok())
-    {
-        if e.kind != 0 {
-            continue;
-        }
-        let Some(name) = ProfileMeta::from_kind0_content(&e.content)
-            .ok()
-            .and_then(|m| m.best_name())
-        else {
-            continue;
-        };
-        let pk = e.pubkey.to_lowercase();
-        if newest.get(&pk).is_none_or(|(at, _)| e.created_at > *at) {
-            newest.insert(pk, (e.created_at, name));
-        }
-    }
-    newest
-        .into_iter()
-        .map(|(pk, (_, name))| (pk, name))
-        .collect()
+        .filter_map(|(pk, meta)| Some((pk, meta.best_name()?)))
+        .collect();
+    (names, found.unsure)
 }

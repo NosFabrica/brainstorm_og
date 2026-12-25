@@ -5,6 +5,7 @@
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
@@ -14,8 +15,17 @@ pub struct StubRelay {
     pub url: String,
     pub events: Arc<Mutex<Vec<Value>>>,
     pub filters: Arc<Mutex<Vec<Value>>>,
+    /// Connections accepted so far.
+    pub connections: Arc<AtomicUsize>,
     /// Filter key -> how many more REQs carrying it get no answer (so the read times out).
     stalls: Arc<Mutex<HashMap<&'static str, u32>>>,
+    /// REQs mentioning this key are answered with `CLOSED`.
+    refused: Arc<Mutex<Option<&'static str>>>,
+    /// REQs for this kind likewise.
+    refused_kind: Arc<Mutex<Option<u32>>>,
+    /// Reads mentioning this key find nothing, and the "partial" notice is sent
+    /// for the first of them on a connection, as the search relay does.
+    partial: Arc<Mutex<Option<&'static str>>>,
 }
 
 impl StubRelay {
@@ -25,11 +35,16 @@ impl StubRelay {
             url: format!("ws://{}", listener.local_addr().unwrap()),
             events: Arc::new(Mutex::new(events)),
             filters: Arc::default(),
+            connections: Arc::default(),
             stalls: Arc::default(),
+            refused: Arc::default(),
+            refused_kind: Arc::default(),
+            partial: Arc::default(),
         };
         let r = relay.clone();
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
+                r.connections.fetch_add(1, Ordering::Relaxed);
                 let r = r.clone();
                 tokio::spawn(async move {
                     let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
@@ -40,7 +55,12 @@ impl StubRelay {
                             json!(["AUTH", "challenge"]).to_string().into(),
                         ))
                         .await;
-                    while let Some(Ok(Message::Text(req))) = ws.next().await {
+                    let mut told = false;
+                    while let Some(Ok(frame)) = ws.next().await {
+                        // Pings are answered by the library.
+                        let Message::Text(req) = frame else {
+                            continue;
+                        };
                         let Ok(req) = serde_json::from_str::<Value>(&req) else {
                             continue;
                         };
@@ -51,6 +71,24 @@ impl StubRelay {
                         let filters: Vec<Value> = req.as_array().unwrap()[2..].to_vec();
                         r.filters.lock().unwrap().extend(filters.clone());
                         if r.stalled(&filters) {
+                            continue;
+                        }
+                        if r.refuses(&filters) {
+                            let closed = json!(["CLOSED", sub, "error: refused"]);
+                            let _ = ws.send(Message::Text(closed.to_string().into())).await;
+                            continue;
+                        }
+                        let partial = *r.partial.lock().unwrap();
+                        if partial.is_some_and(|k| filters.iter().any(|f| f.get(k).is_some())) {
+                            let notice = json!(["NOTICE", "partial: some"]);
+                            let said = std::mem::replace(&mut told, true);
+                            for m in (!said)
+                                .then_some(notice)
+                                .into_iter()
+                                .chain([json!(["EOSE", sub])])
+                            {
+                                let _ = ws.send(Message::Text(m.to_string().into())).await;
+                            }
                             continue;
                         }
                         let mut hits: Vec<Value> = r
@@ -87,6 +125,28 @@ impl StubRelay {
         self.stalls.lock().unwrap().insert(key, times);
     }
 
+    /// Hold back what reads mentioning `key` would find; `None` stops.
+    pub fn set_partial(&self, key: Option<&'static str>) {
+        *self.partial.lock().unwrap() = key;
+    }
+
+    /// Refuse REQs mentioning `key`; `None` stops refusing.
+    pub fn refuse(&self, key: Option<&'static str>) {
+        *self.refused.lock().unwrap() = key;
+    }
+
+    fn refuses(&self, filters: &[Value]) -> bool {
+        let key = *self.refused.lock().unwrap();
+        let kind = *self.refused_kind.lock().unwrap();
+        key.is_some_and(|k| filters.iter().any(|f| f.get(k).is_some()))
+            || kind.is_some_and(|k| filters.iter().any(|f| f["kinds"] == json!([k])))
+    }
+
+    /// Refuse REQs for `kind`; `None` stops refusing.
+    pub fn refuse_kind(&self, kind: Option<u32>) {
+        *self.refused_kind.lock().unwrap() = kind;
+    }
+
     fn stalled(&self, filters: &[Value]) -> bool {
         let mut stalls = self.stalls.lock().unwrap();
         for (key, left) in stalls.iter_mut() {
@@ -96,6 +156,10 @@ impl StubRelay {
             }
         }
         false
+    }
+
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::Relaxed)
     }
 
     pub fn push(&self, event: Value) {

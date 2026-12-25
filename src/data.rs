@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::nip19::Pointer;
 use crate::state::AppState;
 
-/// Kind-0 profile metadata, from the in-cluster relay. See CONTEXT.md.
+/// Kind-0 profile metadata, from the search relay. See CONTEXT.md.
 #[derive(Clone, Default, Debug)]
 pub struct ProfileMeta {
     pub name: Option<String>,
@@ -73,7 +73,8 @@ pub struct Card {
     pub hex: String,
     pub meta: ProfileMeta,
     pub overview: Option<Overview>,
-    /// No kind-0 found. Expires fast so the card self-corrects.
+    /// No kind-0 found, or maybe not the newest. Expires fast so the card
+    /// self-corrects.
     pub provisional: bool,
 }
 
@@ -179,15 +180,15 @@ pub async fn get_card(state: &AppState, pointer: &Pointer) -> Card {
 async fn assemble(st: AppState, hex: String) -> Card {
     let deadline = Duration::from_secs(st.config.request_deadline_secs);
     // Whole-request budget: partial data beats a crawler timeout.
-    let meta = tokio::time::timeout(deadline, fetch_meta(&st, &hex))
+    let (meta, unsure) = tokio::time::timeout(deadline, fetch_meta(&st, &hex))
         .await
         .unwrap_or_else(|_| {
             tracing::warn!("kind-0 for {hex} hit the {deadline:?} deadline");
-            None
+            (None, true)
         });
     Card {
         hex,
-        provisional: meta.is_none(),
+        provisional: meta.is_none() || unsure,
         meta: meta.unwrap_or_default(),
         overview: None,
     }
@@ -272,13 +273,12 @@ async fn fetch_overview(state: &AppState, hex: &str) -> Option<Overview> {
     })
 }
 
-async fn fetch_meta(state: &AppState, hex: &str) -> Option<ProfileMeta> {
-    let relay = &state.config.local_relay_url;
-    let meta = crate::relay::fetch_kind0(relay, hex, state.config.fetch_timeout_secs)
-        .await
-        .map_err(|e| tracing::warn!("kind-0 lookup failed for {hex} on {relay}: {e}"))
-        .ok()?;
-    meta.is_useful().then_some(meta)
+/// The kind-0, and whether the relay may have a newer one.
+async fn fetch_meta(state: &AppState, hex: &str) -> (Option<ProfileMeta>, bool) {
+    let found = state.profiles.get_many(&[hex.to_string()]).await;
+    let meta = found.profiles.into_values().next();
+    let useful = meta.filter(|m| m.is_useful()).map(|m| (*m).clone());
+    (useful, found.unsure)
 }
 
 #[derive(Deserialize)]

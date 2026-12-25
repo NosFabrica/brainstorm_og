@@ -29,6 +29,10 @@ pub struct AppState {
     pub fontdb: Arc<fontdb::Database>,
     /// Bundled faces, for measuring text before layout.
     pub metrics: Arc<crate::render::Metrics>,
+    /// Every relay read, over shared connections.
+    pub relay: crate::relay::RelayClient,
+    /// Kind-0 profiles, shared by cards and the names in note text.
+    pub profiles: crate::profiles::Profiles,
     pub card_cache: Cache<String, Card>,
     /// Pubkey -> follower counts, `None` when the fetch failed. Apart from the
     /// card because only a profile page without a bio uses them.
@@ -37,7 +41,8 @@ pub struct AppState {
     pub entity_cache: Cache<String, crate::cards::Outcome>,
     /// Short code -> what it names. Immutable once minted, so no TTL.
     pub short_code_cache: Cache<String, crate::data::ShortTarget>,
-    pub png_cache: Cache<String, Bytes>,
+    /// Entity key or pubkey, and card version -> PNG.
+    pub png_cache: Cache<String, crate::render::Png>,
     /// Fixed-window rate-limit counters for `/link-preview`, keyed by caller and
     /// client IP. Entries expire with the window.
     pub preview_rate: Cache<String, Arc<AtomicU64>>,
@@ -115,6 +120,19 @@ impl AppState {
             .context("building tiles client")?;
         let tile_cache = crate::map::tile_cache();
 
+        let relay = crate::relay::RelayClient::new(
+            config.local_relay_url.clone(),
+            crate::relay::RelayOptions::new(
+                Duration::from_secs(config.fetch_timeout_secs),
+                config.relay_max_subscriptions,
+            ),
+        );
+        let profiles = crate::profiles::Profiles::new(
+            relay.clone(),
+            Duration::from_secs(config.profile_cache_ttl_secs),
+            Duration::from_secs(config.not_found_ttl_secs),
+        );
+
         let ttl = Duration::from_secs(config.cache_ttl_secs);
         let card_cache = Cache::builder()
             .max_capacity(config.card_cache_capacity)
@@ -146,9 +164,14 @@ impl AppState {
             .max_capacity(config.card_cache_capacity)
             .build();
         let png_cache = Cache::builder()
-            .weigher(|_k: &String, v: &Bytes| v.len().min(u32::MAX as usize) as u32)
+            .weigher(|_k: &String, v: &crate::render::Png| {
+                v.bytes.len().min(u32::MAX as usize) as u32
+            })
             .max_capacity(config.png_cache_max_bytes)
-            .time_to_live(ttl)
+            .expire_after(crate::render::PngExpiry {
+                incomplete: Duration::from_secs(config.provisional_ttl_secs),
+                normal: ttl,
+            })
             .build();
 
         let preview_rate = crate::link_preview::rate_limit::buckets(Duration::from_secs(
@@ -173,6 +196,8 @@ impl AppState {
             tile_cache,
             fontdb: Arc::new(db),
             metrics: Arc::new(metrics),
+            relay,
+            profiles,
             card_cache,
             overview_cache,
             entity_cache,
