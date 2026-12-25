@@ -29,7 +29,7 @@ pub struct AppState {
     pub fontdb: Arc<fontdb::Database>,
     /// Bundled faces, for measuring text before layout.
     pub metrics: Arc<crate::render::Metrics>,
-    /// Every relay read, over one shared connection.
+    /// Every relay read, over shared connections.
     pub relay: crate::relay::RelayClient,
     /// Kind-0 profiles, shared by cards and the names in note text.
     pub profiles: crate::profiles::Profiles,
@@ -124,12 +124,13 @@ impl AppState {
             crate::relay::RelayOptions::new(
                 Duration::from_secs(config.fetch_timeout_secs),
                 config.relay_max_subscriptions,
+                config.relay_max_connections,
             ),
         );
         let profiles = crate::profiles::Profiles::new(
             relay.clone(),
             Duration::from_secs(config.profile_cache_ttl_secs),
-            Duration::from_secs(config.provisional_ttl_secs),
+            Duration::from_secs(config.not_found_ttl_secs),
         );
 
         let ttl = Duration::from_secs(config.cache_ttl_secs);

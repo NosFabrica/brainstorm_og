@@ -76,7 +76,7 @@ impl Socket {
 }
 
 fn options(read_ms: u64) -> RelayOptions {
-    RelayOptions::new(Duration::from_millis(read_ms), 40)
+    RelayOptions::new(Duration::from_millis(read_ms), 40, 1)
 }
 
 type Read = tokio::task::JoinHandle<anyhow::Result<Vec<Value>>>;
@@ -129,7 +129,7 @@ async fn interleaved_reads_share_a_socket_and_get_their_own_events() {
     assert!(contents(c).await.is_empty());
     relay.assert_no_dial().await;
     assert_eq!(client.stats()["connections"], 1);
-    assert_eq!(client.stats()["connected"], true);
+    assert_eq!(client.stats()["connected"], 1);
 }
 
 #[tokio::test]
@@ -273,7 +273,7 @@ async fn an_idle_socket_is_pinged() {
 #[tokio::test]
 async fn reads_past_the_cap_wait_for_a_slot() {
     let (relay, url) = Relay::start().await;
-    let client = RelayClient::new(url, RelayOptions::new(WAIT, 2));
+    let client = RelayClient::new(url, RelayOptions::new(WAIT, 2, 1));
     let reads: Vec<_> = ["a", "b", "c"].map(|n| read(&client, n)).into();
     let mut ws = relay.accept().await;
     let (first, _) = ws.expect("REQ").await;
@@ -288,6 +288,52 @@ async fn reads_past_the_cap_wait_for_a_slot() {
     for r in reads {
         r.await.unwrap().unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_spare_connection_opens_when_full_and_closes_when_idle() {
+    let (relay, url) = Relay::start().await;
+    let client = RelayClient::new(
+        url,
+        RelayOptions {
+            ping_every: Duration::from_millis(200),
+            ..RelayOptions::new(WAIT, 1, 2)
+        },
+    );
+    let a = read(&client, "a");
+    let mut first = relay.accept().await;
+    let (sub_a, _) = first.expect("REQ").await;
+    let (b, c) = (read(&client, "b"), read(&client, "c"));
+    let mut spare = relay.accept().await;
+    let (sub_b, _) = spare.expect("REQ").await;
+    spare.assert_quiet().await; // `c` waits: both are full
+
+    first.eose(&sub_a).await;
+    a.await.unwrap().unwrap();
+    first.expect("CLOSE").await;
+    let (sub_c, _) = first.expect("REQ").await;
+    first.eose(&sub_c).await;
+    spare.eose(&sub_b).await;
+    b.await.unwrap().unwrap();
+    c.await.unwrap().unwrap();
+
+    // Keep the first one answering pings while the spare runs out of use.
+    let first = tokio::spawn(async move {
+        first.expect("CLOSE").await;
+        first.expect("REQ").await;
+        first
+    });
+    spare.expect("CLOSE").await;
+    let closed = timeout(WAIT, async {
+        while !matches!(spare.0.next().await, Some(Ok(Message::Close(_))) | None) {}
+    });
+    closed.await.expect("the spare stayed open");
+    assert_eq!(client.stats()["connected"], 1);
+
+    let d = read(&client, "d");
+    first.await.unwrap(); // `d` went to the first
+    d.abort();
+    relay.assert_no_dial().await;
 }
 
 #[tokio::test]

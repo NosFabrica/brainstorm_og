@@ -34,6 +34,14 @@ pub struct Profiles {
     in_flight: InFlight,
 }
 
+/// What [`Profiles::get_many`] came back with.
+pub struct Found {
+    /// By lowercase pubkey. One the relay doesn't have is absent.
+    pub profiles: HashMap<String, Arc<ProfileMeta>>,
+    /// A read failed, so an absent one may exist after all.
+    pub failed: bool,
+}
+
 struct Expiry {
     found: Duration,
     missing: Duration,
@@ -62,8 +70,8 @@ fn weight(pubkey: &str, entry: &Entry) -> u32 {
 }
 
 impl Profiles {
-    /// A missing profile is kept no longer than `missing`, so one that was just
-    /// published isn't held back past the provisional card drawn without it.
+    /// A missing profile is kept for `missing`. Keep it short: a provisional
+    /// card drawn from it lives on for its own TTL, so the two add up.
     pub fn new(relay: RelayClient, ttl: Duration, missing: Duration) -> Self {
         Profiles {
             relay,
@@ -85,18 +93,21 @@ impl Profiles {
 
     pub async fn get(&self, pubkey: &str) -> Option<Arc<ProfileMeta>> {
         let key = pubkey.to_lowercase();
-        self.get_many(std::slice::from_ref(&key)).await.remove(&key)
+        self.get_many(std::slice::from_ref(&key))
+            .await
+            .profiles
+            .remove(&key)
     }
 
-    /// Profiles by lowercase pubkey; ones that are missing or whose read failed
-    /// are absent. Whatever is neither cached nor on its way goes in one REQ.
-    pub async fn get_many(&self, pubkeys: &[String]) -> HashMap<String, Arc<ProfileMeta>> {
-        let mut found = HashMap::new();
+    /// Whatever is neither cached nor on its way is asked for in one REQ.
+    pub async fn get_many(&self, pubkeys: &[String]) -> Found {
+        let mut profiles = HashMap::new();
+        let mut failed = false;
         let mut absent = Vec::new();
         for key in pubkeys.iter().map(|pk| pk.to_lowercase()) {
             match self.cache.get(&key).await {
                 Some(Some(meta)) => {
-                    found.insert(key, meta);
+                    profiles.insert(key, meta);
                 }
                 Some(None) => {}
                 None if absent.contains(&key) => {}
@@ -104,12 +115,15 @@ impl Profiles {
             }
         }
         for (key, batch) in self.join_or_start(absent) {
-            let entry = batch.await.and_then(|b| b.get(&key).cloned().flatten());
-            if let Some(meta) = entry {
-                found.insert(key, meta);
+            let Some(entries) = batch.await else {
+                failed = true;
+                continue;
+            };
+            if let Some(meta) = entries.get(&key).cloned().flatten() {
+                profiles.insert(key, meta);
             }
         }
-        found
+        Found { profiles, failed }
     }
 
     /// The read each key is on, starting one for those that have none.

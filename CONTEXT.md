@@ -80,6 +80,11 @@ took ~290 ms and the read itself ~100 ms, while 20 subscriptions at once on one
 socket all finished within 107 ms. So one task owns one socket and every read is
 a subscription on it.
 
+The relay caps subscriptions per connection (50; we use 40). With a relay
+answering in 1 s, one socket finished 120 of 400 concurrent reads before they
+timed out, so reads spill onto spare connections, up to
+`RELAY_MAX_CONNECTIONS`, when the first is full. Spares close once idle.
+
 Reads are not merged into shared REQs: separate subscriptions were as fast, and
 merging would tie one read's limit and failure to another's. The exception is
 kind 0, which is what pages really have in common — many notes name the same few

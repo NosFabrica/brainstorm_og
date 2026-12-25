@@ -93,10 +93,10 @@ it degrades unfurls back to the generic card rather than breaking anything.
   burst of viewers of one note is one outbound fetch. A successful response
   carries the same `max-age`, so the browser and nginx cache it too.
 - `GET /healthz` → JSON with the loaded font family and face count, plus
-  `entry_count` and `weighted_size` per cache, and the relay connection:
-  `connected`, `connections` opened since start (growing with traffic means the
-  socket isn't being kept) and open `subscriptions`. `connected: false` is
-  normal before the first read or after an idle drop. Cheap enough for a readiness
+  `entry_count` and `weighted_size` per cache, and the relay
+  connections: `connected` now, `connections` opened since start (growing with
+  steady traffic means they aren't being kept) and open `subscriptions`.
+  `connected: 0` is normal before the first read or after an idle drop. Cheap enough for a readiness
   probe: moka's own figures, read without forcing its housekeeping, so they lag
   slightly rather than costing anything.
 
@@ -128,9 +128,10 @@ with a different audience and is free to look different.
   author strips and the names in note text; one already being fetched is waited
   for, not asked for again.
 - **Relay connection**: one per process, opened by the first read and kept.
-  Every read is a subscription on it (`src/relay.rs`), at most
-  `RELAY_MAX_SUBSCRIPTIONS` at a time; more queue inside their own
-  `FETCH_TIMEOUT_SECS`. A lost connection is redialled by the reads that need
+  Every read is a subscription on it (`src/relay.rs`). When its
+  `RELAY_MAX_SUBSCRIPTIONS` are all taken, reads spill onto up to
+  `RELAY_MAX_CONNECTIONS` in all, and the extra ones close once idle; past that
+  they queue inside their own `FETCH_TIMEOUT_SECS`. A lost connection is redialled by the reads that need
   it, each resent once. A read the relay refuses (`CLOSED`) or that loses its
   connection twice has failed; it is never taken for an empty answer.
 - **Relationship counts**: one call to ORE-02
@@ -210,13 +211,14 @@ container; the caches are in-memory, so restarting is what resets them.
 | `API_BASE_URL` | `http://brainstorm-server:8000` | follower counts (ORE-02 `/stats/pubkey`) |
 | `APP_BASE_URL` | `https://brainstorm.world` | **every** absolute URL we emit |
 | `LOCAL_RELAY_URL` | `wss://search.brainstorm.world` | the only relay queried; must accept NIP-50 `search` (strfry rejects it) |
-| `RELAY_MAX_SUBSCRIPTIONS` | `40` | reads open at once on the relay connection; more queue. Keep under the relay's NIP-11 `max_subscriptions` (50) |
-| `PROFILE_CACHE_TTL_SECS` | `60` | how long a kind-0 is reused across pages; a missing one no longer than `PROVISIONAL_TTL_SECS`; `0` keeps none |
+| `RELAY_MAX_SUBSCRIPTIONS` | `40` | reads open at once per relay connection. Keep under the relay's NIP-11 `max_subscriptions` (50) |
+| `RELAY_MAX_CONNECTIONS` | `4` | relay connections under load; one is enough until its subscriptions are all taken |
+| `PROFILE_CACHE_TTL_SECS` | `60` | how long a kind-0 is reused across pages; `0` keeps none |
 | `CACHE_MAX_ENTRIES` | `500` | card LRU size |
 | `CACHE_MAX_BYTES` | `67108864` (64 MB) | rendered-PNG LRU cap |
 | `CACHE_TTL_SECS` | `600` | origin re-render interval |
-| `PROVISIONAL_TTL_SECS` | `60` | TTL when no kind-0 was found, and for failed counts |
-| `NOT_FOUND_TTL_SECS` | `15` | how long an entity the relay lacks is remembered as missing; `0` never |
+| `PROVISIONAL_TTL_SECS` | `60` | TTL of a card whose kind-0, mentioned names or delete check is missing, and for failed counts |
+| `NOT_FOUND_TTL_SECS` | `15` | how long an entity or kind-0 the relay lacks is remembered as missing; `0` never |
 | `IMG_PROXY_PATH` | `/img` | the UI's imgproxy under `APP_BASE_URL`, for an entity's own picture; set empty to advertise originals |
 | `HTML_CACHE_MAX_AGE` | `300` | meta HTML `Cache-Control` |
 | `IMAGE_CACHE_MAX_AGE` | `31536000` | card `Cache-Control`, immutable |

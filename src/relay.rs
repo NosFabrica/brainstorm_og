@@ -1,4 +1,4 @@
-//! Reads from the search relay, all of them over one shared connection.
+//! Reads from the search relay, over one shared connection.
 //!
 //! One relay, from config — deliberately not a fan-out. The original design
 //! raced six public relays behind `nprofile` hints, which is what produced a
@@ -12,12 +12,16 @@
 //! ~100 ms), so the socket is kept and each read is a subscription on it. One
 //! task owns the socket; [`RelayClient::read`] hands it filters and waits. The
 //! task dials on the first read and redials when a read finds the socket gone.
+//!
+//! Relays cap subscriptions per connection, so when that one is full, and only
+//! then, reads spill onto further ones, which close again once idle. Without
+//! them a slow relay turns the cap into a queue most reads time out in.
 
 use anyhow::{anyhow, bail, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -36,9 +40,11 @@ const MAX_SENDS: u8 = 2;
 pub struct RelayOptions {
     /// Whole budget of one read: queueing, dialling and any resend included.
     pub read_timeout: Duration,
-    /// Open subscriptions at once; reads past it queue. Relays refuse REQs over
-    /// their own `max_subscriptions` (NIP-11), so stay under it.
+    /// Open subscriptions per connection. Relays refuse REQs over their own
+    /// `max_subscriptions` (NIP-11), so stay under it.
     pub max_subscriptions: usize,
+    /// Connections when every subscription is taken; reads past that queue.
+    pub max_connections: usize,
     /// Keeps an idle socket open through the proxies in between.
     pub ping_every: Duration,
     /// Silence after a ping that means the socket is dead. Well under
@@ -47,17 +53,18 @@ pub struct RelayOptions {
 }
 
 impl RelayOptions {
-    pub fn new(read_timeout: Duration, max_subscriptions: usize) -> Self {
+    pub fn new(read_timeout: Duration, max_subscriptions: usize, max_connections: usize) -> Self {
         RelayOptions {
             read_timeout,
             max_subscriptions,
+            max_connections,
             ping_every: Duration::from_secs(25),
             pong_wait: read_timeout / 2,
         }
     }
 }
 
-/// Handle to the shared connection. Clones share it.
+/// Handle to the shared connections. Clones share them.
 #[derive(Clone)]
 pub struct RelayClient {
     inner: Arc<Inner>,
@@ -66,18 +73,32 @@ pub struct RelayClient {
 struct Inner {
     url: String,
     options: RelayOptions,
-    /// The connection task's inbox. Spawned on the first read, so building the
-    /// client needs no runtime, and again should the task ever die.
-    task: Mutex<Option<mpsc::UnboundedSender<Command>>>,
+    /// Filled from the front, so the later ones are used only under load.
+    lanes: Mutex<Vec<Lane>>,
     next_id: AtomicU64,
-    /// Held by a read until its subscription is closed.
+    /// One per subscription of every lane: a permit means some lane has room.
     slots: Arc<Semaphore>,
     stats: Arc<Stats>,
 }
 
+/// One connection's place, whether or not it is open.
+struct Lane {
+    /// The connection task's inbox. Spawned on the first read, so building the
+    /// client needs no runtime, and again should the task ever die.
+    task: Option<mpsc::UnboundedSender<Command>>,
+    slots: Arc<Semaphore>,
+}
+
+/// Held by a read until its subscription is closed. The lane's is declared
+/// first, so it drops first and `any` never promises room that isn't there yet.
+struct Slot {
+    _lane: OwnedSemaphorePermit,
+    _any: OwnedSemaphorePermit,
+}
+
 #[derive(Default)]
 struct Stats {
-    connected: AtomicBool,
+    connected: AtomicUsize,
     connections: AtomicU64,
 }
 
@@ -94,7 +115,7 @@ struct Subscription {
     events: Vec<Value>,
     sends: u8,
     reply: oneshot::Sender<Result<Vec<Value>>>,
-    _slot: OwnedSemaphorePermit,
+    _slot: Slot,
 }
 
 /// Frees the subscription of a read that timed out or was dropped.
@@ -114,9 +135,18 @@ impl RelayClient {
         RelayClient {
             inner: Arc::new(Inner {
                 url: url.into(),
-                slots: Arc::new(Semaphore::new(options.max_subscriptions)),
+                slots: Arc::new(Semaphore::new(
+                    options.max_subscriptions * options.max_connections,
+                )),
+                lanes: Mutex::new(
+                    (0..options.max_connections)
+                        .map(|_| Lane {
+                            task: None,
+                            slots: Arc::new(Semaphore::new(options.max_subscriptions)),
+                        })
+                        .collect(),
+                ),
                 options,
-                task: Mutex::default(),
                 next_id: AtomicU64::new(1),
                 stats: Arc::default(),
             }),
@@ -146,8 +176,8 @@ impl RelayClient {
             [only] => only.get("limit").and_then(Value::as_u64),
             _ => None,
         };
-        let slot = self.inner.slots.clone().acquire_owned().await?;
-        let task = self.task();
+        let any = self.inner.slots.clone().acquire_owned().await?;
+        let (task, slot) = self.lane(any)?;
         let id = self.inner.next_id.fetch_add(1, Relaxed);
         let (reply, answer) = oneshot::channel();
         let subscription = Subscription {
@@ -167,38 +197,49 @@ impl RelayClient {
         answer.await.map_err(|_| anyhow!("relay task is gone"))?
     }
 
-    fn task(&self) -> mpsc::UnboundedSender<Command> {
-        let mut task = self
-            .inner
-            .task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        match task.as_ref() {
-            Some(tx) if !tx.is_closed() => tx.clone(),
-            _ => {
-                let (tx, inbox) = mpsc::unbounded_channel();
-                let connection = Connection {
-                    url: self.inner.url.clone(),
-                    options: self.inner.options.clone(),
-                    stats: self.inner.stats.clone(),
-                    inbox,
-                    open: HashMap::new(),
-                };
-                tokio::spawn(connection.run());
-                *task = Some(tx.clone());
-                tx
-            }
+    /// The first lane with room. Picked under the lock: slots are only freed
+    /// meanwhile, never taken, so `any` guarantees the search finds one.
+    fn lane(&self, any: OwnedSemaphorePermit) -> Result<(mpsc::UnboundedSender<Command>, Slot)> {
+        let inner = &*self.inner;
+        let mut lanes = inner.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        let (index, lane, permit) = lanes
+            .iter_mut()
+            .enumerate()
+            .find_map(|(i, lane)| {
+                let permit = lane.slots.clone().try_acquire_owned().ok()?;
+                Some((i, lane, permit))
+            })
+            .ok_or_else(|| anyhow!("no relay connection has room"))?;
+        let slot = Slot {
+            _lane: permit,
+            _any: any,
+        };
+        if let Some(task) = lane.task.as_ref().filter(|t| !t.is_closed()) {
+            return Ok((task.clone(), slot));
         }
+        let (task, inbox) = mpsc::unbounded_channel();
+        let connection = Connection {
+            spare: index > 0,
+            url: inner.url.clone(),
+            options: inner.options.clone(),
+            stats: inner.stats.clone(),
+            inbox,
+            open: HashMap::new(),
+        };
+        lane.task = Some(task.clone());
+        tokio::spawn(connection.run());
+        Ok((task, slot))
     }
 
-    /// For `/healthz`. `connections` counts every one opened, so growth under
-    /// steady traffic means the socket isn't being kept.
+    /// For `/healthz`: connections open now, and ever opened. The latter growing
+    /// under steady traffic means sockets aren't being kept.
     pub fn stats(&self) -> Value {
-        let max = self.inner.options.max_subscriptions;
+        let options = &self.inner.options;
+        let max = options.max_subscriptions * options.max_connections;
         json!({
             "connected": self.inner.stats.connected.load(Relaxed),
             "connections": self.inner.stats.connections.load(Relaxed),
-            "subscriptions": max - self.inner.slots.available_permits().min(max),
+            "subscriptions": max.saturating_sub(self.inner.slots.available_permits()),
         })
     }
 }
@@ -207,11 +248,15 @@ impl RelayClient {
 enum End {
     /// Every client is gone.
     Unused,
+    /// Under load this was a spare; now it has nothing to do.
+    Idle,
     Lost(anyhow::Error),
 }
 
 /// The task's side: the socket and what is open on it.
 struct Connection {
+    /// Not the first: closes when idle.
+    spare: bool,
     url: String,
     options: RelayOptions,
     stats: Arc<Stats>,
@@ -234,14 +279,15 @@ impl Connection {
             let ws = match self.dial().await {
                 Ok(ws) => ws,
                 Err(End::Unused) => return,
-                Err(End::Lost(_)) => continue,
+                Err(End::Idle | End::Lost(_)) => continue,
             };
             self.stats.connections.fetch_add(1, Relaxed);
-            self.stats.connected.store(true, Relaxed);
+            self.stats.connected.fetch_add(1, Relaxed);
             let end = self.serve(ws).await;
-            self.stats.connected.store(false, Relaxed);
+            self.stats.connected.fetch_sub(1, Relaxed);
             match end {
                 End::Unused => return,
+                End::Idle => {}
                 End::Lost(e) => self.lost(&e),
             }
         }
@@ -282,15 +328,15 @@ impl Connection {
     /// Run reads over `ws` until it is lost or nobody needs it.
     async fn serve(&mut self, mut ws: Ws) -> End {
         match self.serve_inner(&mut ws).await {
-            Ok(()) => {
+            Ok(end) => {
                 let _ = timeout(self.options.pong_wait, ws.close(None)).await;
-                End::Unused
+                end
             }
             Err(e) => End::Lost(e),
         }
     }
 
-    async fn serve_inner(&mut self, ws: &mut Ws) -> Result<()> {
+    async fn serve_inner(&mut self, ws: &mut Ws) -> Result<End> {
         let RelayOptions {
             ping_every,
             pong_wait,
@@ -299,6 +345,7 @@ impl Connection {
         let mut ping = interval_at(Instant::now() + ping_every, ping_every);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut heard = Instant::now();
+        let mut used = Instant::now();
         // Set while a ping is unanswered: when to give the socket up.
         let mut dead_at: Option<Instant> = None;
 
@@ -325,6 +372,7 @@ impl Connection {
                 command = self.inbox.recv() => match command {
                     Some(Command::Read(id, sub)) => {
                         self.open.insert(id, sub);
+                        used = Instant::now();
                         self.request(ws, id).await?;
                         // A socket can die without a word. Asking now, not at
                         // the next tick, lets this very read outlive it.
@@ -335,9 +383,15 @@ impl Connection {
                             self.send(ws, close(id)).await?;
                         }
                     }
-                    None => return Ok(()),
+                    None => return Ok(End::Unused),
                 },
-                _ = ping.tick() => probe = true,
+                // A read already in the inbox stays there for the next dial.
+                _ = ping.tick() => {
+                    if self.spare && self.open.is_empty() && used.elapsed() >= ping_every {
+                        return Ok(End::Idle);
+                    }
+                    probe = true;
+                }
                 _ = sleep_until(dead_at.unwrap_or_else(Instant::now)), if dead_at.is_some() => {
                     bail!("no answer to a ping in {pong_wait:?}")
                 }

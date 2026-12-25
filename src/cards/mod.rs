@@ -340,12 +340,14 @@ pub async fn author(st: &AppState, pubkey: &str) -> Author {
     }
 }
 
-/// Display names for referenced pubkeys. Missing ones are absent.
-pub async fn names(st: &AppState, pubkeys: &[String]) -> HashMap<String, String> {
-    st.profiles
-        .get_many(pubkeys)
-        .await
+/// Display names for referenced pubkeys, and whether any read failed. Missing
+/// ones are absent.
+pub async fn names(st: &AppState, pubkeys: &[String]) -> (HashMap<String, String>, bool) {
+    let found = st.profiles.get_many(pubkeys).await;
+    let names = found
+        .profiles
         .into_iter()
         .filter_map(|(pk, meta)| Some((pk, meta.best_name()?)))
-        .collect()
+        .collect();
+    (names, found.failed)
 }

@@ -22,7 +22,7 @@ fn kind0(pubkey: &str, name: &str) -> Value {
 fn profiles(relay: &StubRelay, ttl_ms: u64, missing_ms: u64) -> Profiles {
     let client = RelayClient::new(
         &*relay.url,
-        RelayOptions::new(Duration::from_millis(500), 40),
+        RelayOptions::new(Duration::from_millis(500), 40, 1),
     );
     Profiles::new(
         client,
@@ -44,7 +44,7 @@ async fn only_profiles_not_held_yet_are_asked_for() {
     let p = profiles(&relay, 60_000, 60_000);
     assert_eq!(p.get(&a).await.unwrap().name.as_deref(), Some("alice"));
     // Case doesn't make it another person.
-    let found = p.get_many(&[a.to_uppercase(), b.clone()]).await;
+    let found = p.get_many(&[a.to_uppercase(), b.clone()]).await.profiles;
     assert_eq!(found[&a].name.as_deref(), Some("alice"));
     assert_eq!(found[&b].name.as_deref(), Some("bob"));
     p.get_many(&[a.clone(), b.clone()]).await;
@@ -63,7 +63,7 @@ async fn overlapping_concurrent_reads_ask_once() {
     let p = profiles(&relay, 60_000, 60_000);
     let (one, two) = ([a.clone(), b.clone()], [b.clone(), c.clone()]);
     let (one, two) = tokio::join!(p.get_many(&one), p.get_many(&two));
-    assert_eq!((one.len(), two.len()), (2, 2));
+    assert_eq!((one.profiles.len(), two.profiles.len()), (2, 2));
     let mut authors: Vec<Value> = asked(&relay)
         .iter()
         .flat_map(|a| a.as_array().unwrap().clone())
@@ -91,13 +91,13 @@ async fn profiles_expire_and_missing_ones_sooner() {
     let relay = StubRelay::start(vec![kind0(&a, "alice")]).await;
     let p = profiles(&relay, 600, 100);
     let both = [a.clone(), b.clone()];
-    assert_eq!(p.get_many(&both).await.len(), 1);
+    assert_eq!(p.get_many(&both).await.profiles.len(), 1);
     assert!(p.get(&b).await.is_none());
     assert_eq!(asked(&relay).len(), 1, "a miss is remembered too");
 
     relay.push(kind0(&b, "bob"));
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(p.get_many(&both).await.len(), 2);
+    assert_eq!(p.get_many(&both).await.profiles.len(), 2);
     assert_eq!(asked(&relay)[1], json!([b]));
 
     tokio::time::sleep(Duration::from_millis(700)).await;
@@ -111,6 +111,35 @@ async fn a_failed_read_is_not_remembered() {
     let relay = StubRelay::start(vec![kind0(&a, "alice")]).await;
     relay.stall("authors", 1);
     let p = profiles(&relay, 60_000, 60_000);
+    let found = p.get_many(std::slice::from_ref(&a)).await;
+    assert!(found.profiles.is_empty() && found.failed);
+    let found = p.get_many(&[a]).await;
+    assert!(found.profiles.len() == 1 && !found.failed);
+}
+
+#[tokio::test]
+async fn a_profile_read_again_is_kept_again() {
+    let a = hex('a');
+    let relay = StubRelay::start(vec![kind0(&a, "alice")]).await;
+    let p = profiles(&relay, 300, 300);
+    for reads in 1..=3 {
+        p.get(&a).await;
+        p.get(&a).await;
+        assert_eq!(asked(&relay).len(), reads);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_profile_that_turns_up_is_kept_like_any_other() {
+    let a = hex('a');
+    let relay = StubRelay::start(vec![]).await;
+    let p = profiles(&relay, 60_000, 50);
     assert!(p.get(&a).await.is_none());
-    assert!(p.get(&a).await.is_some());
+    relay.push(kind0(&a, "alice"));
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(p.get(&a).await.is_some());
+    }
+    assert_eq!(asked(&relay).len(), 2);
 }

@@ -65,7 +65,7 @@ async fn healthz_reports_fonts() {
     assert_eq!(v["font_family"], "Figtree");
 
     let relay = &serde_json::from_str::<serde_json::Value>(&body).unwrap()["relay"];
-    assert_eq!(relay["connected"], false);
+    assert_eq!(relay["connected"], 0);
     assert_eq!(relay["subscriptions"], 0);
 }
 

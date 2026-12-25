@@ -32,7 +32,7 @@ async fn kind0_req_names_a_lens_and_returns_the_profile() {
         req
     });
 
-    let client = RelayClient::new(url, RelayOptions::new(Duration::from_secs(2), 40));
+    let client = RelayClient::new(url, RelayOptions::new(Duration::from_secs(2), 40, 1));
     let minute = Duration::from_secs(60);
     let meta = Profiles::new(client, minute, minute)
         .get(HEX)

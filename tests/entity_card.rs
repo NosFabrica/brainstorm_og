@@ -375,6 +375,52 @@ async fn pages_share_one_connection_and_the_profiles_they_name() {
 }
 
 #[tokio::test]
+async fn a_failed_names_read_caches_the_card_briefly() {
+    let mention = format!("hi nostr:{}", nip19::npub_from_hex(BOB).unwrap());
+    let relay = StubRelay::start(vec![
+        note(NOTE, &mention, json!([])),
+        kind0(ALICE, "alice"),
+        kind0(BOB, "bob"),
+    ])
+    .await;
+    let app = common::router_with(Config {
+        local_relay_url: relay.url.clone(),
+        provisional_ttl_secs: 1,
+        ..common::config()
+    });
+    // The author is known already, so only the mention's read is refused.
+    get_on(&app, &format!("/p/{ALICE}")).await;
+    // By kind: a refused delete check would make the card brief by itself.
+    relay.refuse_kind(Some(0));
+    let uri = format!("/meta/e/{}", nevent(NOTE));
+    let (_, _, body) = get_on(&app, &uri).await;
+    assert!(meta(&body, "og:description").contains("npub1"), "{body}");
+    relay.refuse_kind(None);
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let (_, _, body) = get_on(&app, &uri).await;
+    assert!(meta(&body, "og:description").contains("bob"), "{body}");
+}
+
+#[tokio::test]
+async fn a_new_profile_is_not_hidden_by_an_earlier_mention() {
+    // Mentioned while it had no kind-0, then published and visited.
+    let mention = format!("hi nostr:{}", nip19::npub_from_hex(BOB).unwrap());
+    let relay =
+        StubRelay::start(vec![note(NOTE, &mention, json!([])), kind0(ALICE, "alice")]).await;
+    let app = common::router_with(Config {
+        local_relay_url: relay.url.clone(),
+        provisional_ttl_secs: 60,
+        not_found_ttl_secs: 1,
+        ..common::config()
+    });
+    get_on(&app, &format!("/e/{}", nevent(NOTE))).await;
+    relay.push(kind0(BOB, "bob"));
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let (_, _, body) = get_on(&app, &format!("/p/{BOB}")).await;
+    assert!(meta(&body, "og:title").contains("bob"), "{body}");
+}
+
+#[tokio::test]
 async fn a_refused_delete_check_is_not_taken_for_not_deleted() {
     let relay = StubRelay::start(vec![
         note(NOTE, "hello", json!([])),

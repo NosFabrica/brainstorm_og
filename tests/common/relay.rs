@@ -21,6 +21,8 @@ pub struct StubRelay {
     stalls: Arc<Mutex<HashMap<&'static str, u32>>>,
     /// REQs mentioning this key are answered with `CLOSED`.
     refused: Arc<Mutex<Option<&'static str>>>,
+    /// REQs for this kind likewise.
+    refused_kind: Arc<Mutex<Option<u32>>>,
 }
 
 impl StubRelay {
@@ -33,6 +35,7 @@ impl StubRelay {
             connections: Arc::default(),
             stalls: Arc::default(),
             refused: Arc::default(),
+            refused_kind: Arc::default(),
         };
         let r = relay.clone();
         tokio::spawn(async move {
@@ -111,7 +114,14 @@ impl StubRelay {
 
     fn refuses(&self, filters: &[Value]) -> bool {
         let key = *self.refused.lock().unwrap();
+        let kind = *self.refused_kind.lock().unwrap();
         key.is_some_and(|k| filters.iter().any(|f| f.get(k).is_some()))
+            || kind.is_some_and(|k| filters.iter().any(|f| f["kinds"] == json!([k])))
+    }
+
+    /// Refuse REQs for `kind`; `None` stops refusing.
+    pub fn refuse_kind(&self, kind: Option<u32>) {
+        *self.refused_kind.lock().unwrap() = kind;
     }
 
     fn stalled(&self, filters: &[Value]) -> bool {
