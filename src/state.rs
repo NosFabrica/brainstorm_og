@@ -41,7 +41,8 @@ pub struct AppState {
     pub entity_cache: Cache<String, crate::cards::Outcome>,
     /// Short code -> what it names. Immutable once minted, so no TTL.
     pub short_code_cache: Cache<String, crate::data::ShortTarget>,
-    pub png_cache: Cache<String, Bytes>,
+    /// Entity key or pubkey, and card version -> PNG.
+    pub png_cache: Cache<String, crate::render::Png>,
     /// Fixed-window rate-limit counters for `/link-preview`, keyed by caller and
     /// client IP. Entries expire with the window.
     pub preview_rate: Cache<String, Arc<AtomicU64>>,
@@ -163,9 +164,14 @@ impl AppState {
             .max_capacity(config.card_cache_capacity)
             .build();
         let png_cache = Cache::builder()
-            .weigher(|_k: &String, v: &Bytes| v.len().min(u32::MAX as usize) as u32)
+            .weigher(|_k: &String, v: &crate::render::Png| {
+                v.bytes.len().min(u32::MAX as usize) as u32
+            })
             .max_capacity(config.png_cache_max_bytes)
-            .time_to_live(ttl)
+            .expire_after(crate::render::PngExpiry {
+                incomplete: Duration::from_secs(config.provisional_ttl_secs),
+                normal: ttl,
+            })
             .build();
 
         let preview_rate = crate::link_preview::rate_limit::buckets(Duration::from_secs(

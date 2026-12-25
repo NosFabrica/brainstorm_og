@@ -96,6 +96,10 @@ holds the finished card and coalesces its load.
 complete, so a refused delete check read as "not deleted" and the card of a
 deleted note was cached for the full TTL.
 
+The relay also answers from a partly unreachable index, with a `partial:` NOTICE
+before the EOSE. The NOTICE names no subscription, so every read open on that
+connection counts as partial: what it found stands, what it lacks is unknown.
+
 A socket can die silently, and with only one that would stall every page. So a
 read that finds it quiet pings first, and redials within its own timeout.
 
@@ -137,6 +141,11 @@ left cached cards stale. It defaults to the git commit the image was built from
 (CI passes `GIT_SHA`), so it moves exactly when the renderer can have changed and
 stays put across deploys that don't touch this image. The chart used to set it
 from the Helm release revision, which restarted the pod on every upgrade.
+
+`immutable` is only for the current hash of a card with nothing missing, and
+PNGs are cached by version. An image drawn while the relay or an avatar host was
+down used to be served as immutable, and kept under the healed card's new URL
+too, so a crawler could hold the wrong picture for a year.
 
 Whatever the tagline eventually becomes, it must be **stable for a given card**
 or it desyncs from the hash.

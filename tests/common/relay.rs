@@ -5,7 +5,7 @@
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
@@ -23,6 +23,8 @@ pub struct StubRelay {
     refused: Arc<Mutex<Option<&'static str>>>,
     /// REQs for this kind likewise.
     refused_kind: Arc<Mutex<Option<u32>>>,
+    /// Answer nothing but the search relay's "partial" notice and EOSE.
+    partial: Arc<AtomicBool>,
 }
 
 impl StubRelay {
@@ -36,6 +38,7 @@ impl StubRelay {
             stalls: Arc::default(),
             refused: Arc::default(),
             refused_kind: Arc::default(),
+            partial: Arc::default(),
         };
         let r = relay.clone();
         tokio::spawn(async move {
@@ -73,6 +76,12 @@ impl StubRelay {
                             let _ = ws.send(Message::Text(closed.to_string().into())).await;
                             continue;
                         }
+                        if r.partial.load(Ordering::Relaxed) {
+                            for m in [json!(["NOTICE", "partial: some"]), json!(["EOSE", sub])] {
+                                let _ = ws.send(Message::Text(m.to_string().into())).await;
+                            }
+                            continue;
+                        }
                         let mut hits: Vec<Value> = r
                             .events
                             .lock()
@@ -105,6 +114,11 @@ impl StubRelay {
     /// Leave the next `times` REQs mentioning `key` unanswered.
     pub fn stall(&self, key: &'static str, times: u32) {
         self.stalls.lock().unwrap().insert(key, times);
+    }
+
+    /// Hold every event back, and say so.
+    pub fn set_partial(&self, on: bool) {
+        self.partial.store(on, Ordering::Relaxed);
     }
 
     /// Refuse REQs mentioning `key`; `None` stops refusing.

@@ -259,6 +259,125 @@ async fn the_image_is_a_png() {
     assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
 }
 
+/// The page's `og:image` path, and that image's cache header and bytes.
+async fn card_image(app: &Router, page: &str) -> (String, String, Vec<u8>) {
+    let (_, _, body) = get_on(app, page).await;
+    let url = meta(&body, "og:image").to_string();
+    let path = url.strip_prefix(APP).unwrap().to_string();
+    let (cache, bytes) = image(app, &path).await;
+    (path, cache, bytes)
+}
+
+async fn image(app: &Router, path: &str) -> (String, Vec<u8>) {
+    let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let cache = res.headers()["cache-control"].to_str().unwrap().to_string();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (cache, bytes.to_vec())
+}
+
+#[tokio::test]
+async fn only_a_settled_card_under_its_own_hash_is_immutable() {
+    let relay = StubRelay::start(vec![note(NOTE, "hello", json!([])), kind0(ALICE, "alice")]).await;
+    let app = router(&relay, None);
+    for page in [format!("/e/{}", nevent(NOTE)), format!("/p/{ALICE}")] {
+        let (path, cache, _) = card_image(&app, &page).await;
+        assert!(cache.contains("immutable"), "{path}: {cache}");
+        let bare = path.split('?').next().unwrap();
+        for stale in [bare.to_string(), format!("{bare}?v=old")] {
+            assert_eq!(image(&app, &stale).await.0, "public, max-age=5", "{stale}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_healed_card_is_drawn_again() {
+    let mention = format!("hi nostr:{}", nip19::npub_from_hex(BOB).unwrap());
+    let relay = StubRelay::start(vec![
+        note(NOTE, &mention, json!([])),
+        kind0(ALICE, "alice"),
+        kind0(BOB, "bob"),
+    ])
+    .await;
+    let app = common::router_with(Config {
+        app_base_url: APP.into(),
+        local_relay_url: relay.url.clone(),
+        provisional_ttl_secs: 1,
+        ..common::config()
+    });
+    relay.refuse_kind(Some(0));
+    let pages = [format!("/e/{}", nevent(NOTE)), format!("/p/{BOB}")];
+    let mut before = Vec::new();
+    for page in &pages {
+        let shown = card_image(&app, page).await;
+        assert_eq!(shown.1, "public, max-age=1");
+        before.push(shown);
+    }
+    relay.refuse_kind(None);
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    for (page, (path, _, bytes)) in pages.iter().zip(before) {
+        let (new_path, cache, new_bytes) = card_image(&app, page).await;
+        assert_ne!(new_path, path);
+        assert!(new_bytes != bytes, "{page} kept its provisional image");
+        assert!(cache.contains("immutable"), "{cache}");
+    }
+}
+
+#[tokio::test]
+async fn an_image_missing_its_avatar_is_not_final() {
+    let content = json!({ "name": "alice", "picture": "http://127.0.0.1:1/a.png" });
+    let profile = event(OTHER, ALICE, 0, &content.to_string(), json!([]));
+    let relay = StubRelay::start(vec![note(NOTE, "hello", json!([])), profile]).await;
+    let app = router(&relay, None);
+    for page in [format!("/e/{}", nevent(NOTE)), format!("/p/{ALICE}")] {
+        assert_eq!(card_image(&app, &page).await.1, "public, max-age=5");
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_note_is_not_reported_as_missing() {
+    let relay = StubRelay::start(vec![note(NOTE, "hello", json!([])), kind0(ALICE, "alice")]).await;
+    let app = router(&relay, None);
+    let uri = format!("/e/{}", nevent(NOTE));
+    relay.refuse(Some("ids"));
+    let (status, cache, _) = get_on(&app, &uri).await;
+    assert_eq!((status, &*cache), (StatusCode::NOT_FOUND, "no-store"));
+    relay.refuse(None);
+    relay.set_partial(true);
+    let (status, cache, _) = get_on(&app, &uri).await;
+    assert_eq!((status, &*cache), (StatusCode::NOT_FOUND, "no-store"));
+    relay.set_partial(false);
+    assert_eq!(get_on(&app, &uri).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_address_delete_covers_only_versions_up_to_its_date() {
+    let address = json!([["a", format!("30023:{ALICE}:post")]]);
+    let mut article = event(
+        NOTE,
+        ALICE,
+        30023,
+        "body",
+        json!([["d", "post"], ["title", "Post"]]),
+    );
+    let id = Entity::Address {
+        kind: 30023,
+        pubkey: ALICE.into(),
+        d: "post".into(),
+    };
+    let uri = format!("/e/{}", id.canonical());
+    let delete = event(OTHER, ALICE, 5, "", address);
+    for (age, status) in [
+        (0, StatusCode::NOT_FOUND),
+        (1, StatusCode::OK), // published again a second later
+    ] {
+        article["created_at"] = json!(delete["created_at"].as_u64().unwrap() + age);
+        let relay = StubRelay::start(vec![article.clone(), delete.clone()]).await;
+        assert_eq!(get_on(&router(&relay, None), &uri).await.0, status);
+    }
+}
+
 #[tokio::test]
 async fn a_missing_note_is_retried_once_then_skipped_briefly() {
     let relay = StubRelay::start(vec![]).await;

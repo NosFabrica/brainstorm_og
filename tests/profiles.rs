@@ -143,3 +143,15 @@ async fn a_profile_that_turns_up_is_kept_like_any_other() {
     }
     assert_eq!(asked(&relay).len(), 2);
 }
+
+#[tokio::test]
+async fn a_profile_absent_from_a_partial_answer_is_not_taken_for_missing() {
+    let a = hex('a');
+    let relay = StubRelay::start(vec![kind0(&a, "alice")]).await;
+    relay.set_partial(true);
+    let p = profiles(&relay, 60_000, 60_000);
+    let found = p.get_many(std::slice::from_ref(&a)).await;
+    assert!(found.profiles.is_empty() && found.failed);
+    relay.set_partial(false);
+    assert!(p.get(&a).await.is_some());
+}

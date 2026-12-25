@@ -19,7 +19,7 @@
 //! ones close again once idle.
 
 use anyhow::{anyhow, bail, Result};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{future::select_ok, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -28,7 +28,7 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{interval_at, sleep_until, timeout, Instant, MissedTickBehavior};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -60,6 +60,15 @@ impl RelayOptions {
             pong_wait: read_timeout / 2,
         }
     }
+}
+
+/// What the relay sent for a read.
+#[derive(Debug, Default)]
+pub struct Answer {
+    pub events: Vec<Value>,
+    /// The relay said it may be holding events back, so what is absent here
+    /// may still exist.
+    pub partial: bool,
 }
 
 /// Handle to the shared connections. Clones share them.
@@ -102,9 +111,9 @@ struct Subscription {
     filters: Vec<Value>,
     /// Ends the read early, when a `limit` is the whole question.
     limit: Option<u64>,
-    events: Vec<Value>,
+    answer: Answer,
     sends: u8,
-    reply: oneshot::Sender<Result<Vec<Value>>>,
+    reply: oneshot::Sender<Result<Answer>>,
     slot: OwnedSemaphorePermit,
 }
 
@@ -141,14 +150,14 @@ impl RelayClient {
     /// `include:spam` lens is added here so no read can forget it.
     ///
     /// `Ok` means the relay finished answering: a refusal (`CLOSED`) or a lost
-    /// connection is an error, never an empty or partial result.
-    pub async fn read(&self, filters: Vec<Value>) -> Result<Vec<Value>> {
+    /// connection is an error, never an empty result.
+    pub async fn read(&self, filters: Vec<Value>) -> Result<Answer> {
         timeout(self.inner.options.read_timeout, self.subscribe(filters))
             .await
             .map_err(|_| anyhow!("relay {} timed out", self.url()))?
     }
 
-    async fn subscribe(&self, mut filters: Vec<Value>) -> Result<Vec<Value>> {
+    async fn subscribe(&self, mut filters: Vec<Value>) -> Result<Answer> {
         for f in &mut filters {
             f["search"] = json!("include:spam");
         }
@@ -162,7 +171,7 @@ impl RelayClient {
         let subscription = Subscription {
             filters,
             limit,
-            events: Vec::new(),
+            answer: Answer::default(),
             sends: 0,
             reply,
             slot,
@@ -285,11 +294,8 @@ impl Connection {
     async fn dial(&mut self) -> Result<Ws, End> {
         let waiting: Vec<u64> = self.open.keys().copied().collect();
         let url = self.url.clone();
-        // `true`: no Nagle. Small writes on a long-lived socket would wait for ACKs.
-        let connect = timeout(
-            self.options.read_timeout,
-            tokio_tungstenite::connect_async_with_config(&url, None, true),
-        );
+        let read_timeout = self.options.read_timeout;
+        let connect = timeout(read_timeout, connect(&url, read_timeout / 4));
         tokio::pin!(connect);
         let result = loop {
             tokio::select! {
@@ -302,7 +308,7 @@ impl Connection {
             }
         };
         let error = match result {
-            Ok(Ok((ws, _))) => return Ok(ws),
+            Ok(Ok(ws)) => return Ok(ws),
             Ok(Err(e)) => anyhow!("connecting to {url}: {e}"),
             Err(_) => anyhow!("connecting to {url} timed out"),
         };
@@ -407,7 +413,16 @@ impl Connection {
         };
         let kind = message.first().and_then(Value::as_str).unwrap_or("");
         if kind == "NOTICE" {
-            tracing::warn!("relay {} notice: {:?}", self.url, message.get(1));
+            let text = message.get(1).and_then(Value::as_str).unwrap_or("");
+            tracing::warn!("relay {} notice: {text:?}", self.url);
+            // The search relay's word for "part of my index is unreachable". It
+            // comes before the EOSE but names no subscription, so every open
+            // read is suspect.
+            if text.starts_with("partial:") {
+                for sub in self.open.values_mut() {
+                    sub.answer.partial = true;
+                }
+            }
             return Ok(());
         }
         // Anything else that names no read of ours, the AUTH challenge and
@@ -420,8 +435,11 @@ impl Connection {
         };
         match kind {
             "EVENT" if message.len() > 2 => {
-                sub.events.push(message.swap_remove(2));
-                if sub.limit.is_none_or(|l| (sub.events.len() as u64) < l) {
+                sub.answer.events.push(message.swap_remove(2));
+                if sub
+                    .limit
+                    .is_none_or(|l| (sub.answer.events.len() as u64) < l)
+                {
                     return Ok(());
                 }
             }
@@ -434,8 +452,8 @@ impl Connection {
             }
             _ => return Ok(()),
         }
-        let events = std::mem::take(&mut sub.events);
-        self.finish(id, Ok(events));
+        let answer = std::mem::take(&mut sub.answer);
+        self.finish(id, Ok(answer));
         self.send(ws, close(id)).await
     }
 
@@ -448,7 +466,7 @@ impl Connection {
         }
     }
 
-    fn finish(&mut self, id: u64, answer: Result<Vec<Value>>) {
+    fn finish(&mut self, id: u64, answer: Result<Answer>) {
         if let Some(sub) = self.open.remove(&id) {
             // First, or the reader's next read could find this lane still full.
             drop(sub.slot);
@@ -479,9 +497,26 @@ impl Connection {
             self.finish(id, Err(error));
         }
         for sub in self.open.values_mut() {
-            sub.events.clear();
+            sub.answer = Answer::default();
         }
     }
+}
+
+/// Dial, and dial again alongside if the first is still silent after `hedge`:
+/// every read of a lane waits on this, so one lost SYN must not fail them all.
+async fn connect(url: &str, hedge: Duration) -> Result<Ws, tungstenite::Error> {
+    // `true`: no Nagle. Small writes on a long-lived socket would wait for ACKs.
+    let dial = || {
+        Box::pin(tokio_tungstenite::connect_async_with_config(
+            url, None, true,
+        ))
+    };
+    let mut first = dial();
+    let (ws, _) = match timeout(hedge, &mut first).await {
+        Ok(done) => done?,
+        Err(_) => select_ok([first, dial()]).await?.0,
+    };
+    Ok(ws)
 }
 
 fn sub_id(id: u64) -> String {

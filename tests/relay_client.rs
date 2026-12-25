@@ -1,6 +1,6 @@
 //! The shared relay connection, against a relay the test drives frame by frame.
 
-use brainstorm_og::relay::{RelayClient, RelayOptions};
+use brainstorm_og::relay::{Answer, RelayClient, RelayOptions};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -79,7 +79,7 @@ fn options(read_ms: u64) -> RelayOptions {
     RelayOptions::new(Duration::from_millis(read_ms), 40)
 }
 
-type Read = tokio::task::JoinHandle<anyhow::Result<Vec<Value>>>;
+type Read = tokio::task::JoinHandle<anyhow::Result<Answer>>;
 
 /// A read of `ids: [name]`, which is how the test tells REQs apart.
 fn read(client: &RelayClient, name: &str) -> Read {
@@ -88,7 +88,7 @@ fn read(client: &RelayClient, name: &str) -> Read {
 }
 
 async fn contents(read: Read) -> Vec<String> {
-    let events = read.await.unwrap().unwrap();
+    let events = read.await.unwrap().unwrap().events;
     events
         .iter()
         .map(|e| e["content"].as_str().unwrap().into())
@@ -175,6 +175,40 @@ async fn a_refused_read_is_an_error_not_an_empty_answer() {
     let error = r.await.unwrap().unwrap_err().to_string();
     assert!(error.contains("error: busy"), "{error}");
     ws.assert_quiet().await; // the relay closed it; no CLOSE from us
+}
+
+#[tokio::test]
+async fn a_partial_notice_marks_the_reads_it_may_be_about() {
+    let (relay, url) = Relay::start().await;
+    let client = RelayClient::new(url, options(5000));
+    let a = read(&client, "a");
+    let mut ws = relay.accept().await;
+    let (sub, _) = ws.expect("REQ").await;
+    ws.send(json!(["NOTICE", "partial: index unreachable"]))
+        .await;
+    ws.eose(&sub).await;
+    assert!(a.await.unwrap().unwrap().partial);
+    ws.expect("CLOSE").await;
+
+    let b = read(&client, "b");
+    let (sub, _) = ws.expect("REQ").await;
+    ws.send(json!(["NOTICE", "something else"])).await;
+    ws.eose(&sub).await;
+    assert!(!b.await.unwrap().unwrap().partial, "it outlived its read");
+}
+
+#[tokio::test]
+async fn a_dial_that_hangs_is_raced_by_another() {
+    let (relay, url) = Relay::start().await;
+    let client = RelayClient::new(url, options(2000));
+    let r = read(&client, "a");
+    // Accepted, never answered: as good as a lost SYN.
+    let _hung = timeout(WAIT, relay.0.accept()).await.unwrap().unwrap();
+    let mut ws = relay.accept().await;
+    let (sub, _) = ws.expect("REQ").await;
+    ws.event(&sub, "x").await;
+    ws.eose(&sub).await;
+    assert_eq!(contents(r).await, ["x"]);
 }
 
 #[tokio::test]

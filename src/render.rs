@@ -5,6 +5,7 @@
 
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
+use bytes::Bytes;
 use resvg::{tiny_skia, usvg};
 use std::io::Cursor;
 use std::time::Duration;
@@ -72,20 +73,63 @@ const WORDMARK_W: f32 = 208.0;
 const WORDMARK_H: f32 = WORDMARK_W * 0.23;
 
 /// Render a profile card to PNG. Missing avatar / metadata degrade gracefully.
-pub async fn render_card(state: &AppState, card: &Card) -> Result<Vec<u8>> {
-    let avatar = fetch_optional(state, card.meta.picture.as_deref(), AVATAR_PX, AVATAR_PX).await;
+pub async fn render_card(state: &AppState, card: &Card) -> Result<Png> {
+    let picture = card.meta.picture.as_deref();
+    let avatar = fetch_optional(state, picture, AVATAR_PX, AVATAR_PX).await;
+    let complete = avatar.is_some() || picture.is_none();
     let svg = build_svg(state, card, avatar.as_deref());
-    rasterize(state, svg).await
+    Ok(Png::new(rasterize(state, svg).await?, complete))
+}
+
+/// A rendered card.
+#[derive(Clone)]
+pub struct Png {
+    pub bytes: Bytes,
+    /// Every picture it calls for is in it. Without one it is worth drawing
+    /// again soon, and must not be cached as the card's final image.
+    pub complete: bool,
+}
+
+impl Png {
+    fn new(bytes: Vec<u8>, complete: bool) -> Self {
+        Png {
+            bytes: bytes.into(),
+            complete,
+        }
+    }
+}
+
+/// An incomplete PNG is drawn again as soon as a provisional card is.
+pub struct PngExpiry {
+    pub incomplete: Duration,
+    pub normal: Duration,
+}
+
+impl moka::Expiry<String, Png> for PngExpiry {
+    fn expire_after_create(
+        &self,
+        _key: &String,
+        png: &Png,
+        _now: std::time::Instant,
+    ) -> Option<Duration> {
+        Some(if png.complete {
+            self.normal
+        } else {
+            self.incomplete
+        })
+    }
 }
 
 /// Render an entity card: shared frame, the kind's body, the author strip.
-pub async fn render_entity(state: &AppState, card: &EntityCard) -> Result<Vec<u8>> {
+pub async fn render_entity(state: &AppState, card: &EntityCard) -> Result<Png> {
     let built = &card.built;
     let picture = built.author.as_ref().and_then(|a| a.picture.as_deref());
+    let visual = built.body.visual();
+    let has_visual = visual.is_some();
     let (avatar, image) = tokio::join!(
         fetch_optional(state, picture, STRIP_AV as u32, STRIP_AV as u32),
         async {
-            match built.body.visual() {
+            match visual {
                 Some(Visual::Map(m)) => crate::map::draw(state, m).await,
                 Some(Visual::Image(r)) => {
                     fetch_optional(state, Some(&r.url), r.width, r.height).await
@@ -94,6 +138,8 @@ pub async fn render_entity(state: &AppState, card: &EntityCard) -> Result<Vec<u8
             }
         }
     );
+
+    let complete = (avatar.is_some() || picture.is_none()) && (image.is_some() || !has_visual);
 
     let family = state.config.font_family.clone();
     let body = {
@@ -109,7 +155,8 @@ pub async fn render_entity(state: &AppState, card: &EntityCard) -> Result<Vec<u8
         .as_ref()
         .map(|a| author_strip(&esc(&family), &a.name, avatar.as_deref()))
         .unwrap_or_default();
-    rasterize(state, frame(&format!("{body}\n{strip}"))).await
+    let png = rasterize(state, frame(&format!("{body}\n{strip}"))).await?;
+    Ok(Png::new(png, complete))
 }
 
 /// Loads the bundled faces in file-name order: resvg falls back in load order, and `read_dir`'s isn't fixed.

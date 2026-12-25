@@ -160,18 +160,18 @@ async fn unknown_profile_degrades_to_a_truncated_npub() {
 }
 
 #[tokio::test]
-async fn og_image_is_a_png_and_immutable() {
+async fn og_image_is_a_png() {
     let (status, headers, _) = get(&format!("/og/{NPUB}.png")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(header(&headers, "content-type"), "image/png");
     let cc = header(&headers, "cache-control");
-    assert!(cc.contains("immutable"), "not immutable: {cc}");
+    // No relay here, so the card is provisional.
+    assert_eq!(cc, "public, max-age=5");
 }
 
-/// `?v=` exists to change the URL, never to be read — the handler must ignore
-/// it and still serve the card.
+/// `?v=` only decides how long the image may be kept: any value gets the card.
 #[tokio::test]
-async fn og_image_ignores_the_version_query() {
+async fn og_image_accepts_any_version() {
     let (status, _, _) = get(&format!("/og/{NPUB}.png?v=whatever")).await;
     assert_eq!(status, StatusCode::OK);
 }

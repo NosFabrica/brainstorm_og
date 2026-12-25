@@ -23,7 +23,8 @@ const MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 /// `None`: the relay answered and has no usable kind-0.
 type Entry = Option<Arc<ProfileMeta>>;
-/// What one REQ found, or `None` if it failed.
+/// What one REQ found, or `None` if it failed. A pubkey the relay could not
+/// answer for is left out.
 type Batch = Shared<BoxFuture<'static, Option<Arc<HashMap<String, Entry>>>>>;
 type InFlight = Arc<Mutex<HashMap<String, Batch>>>;
 
@@ -38,7 +39,7 @@ pub struct Profiles {
 pub struct Found {
     /// By lowercase pubkey. One the relay doesn't have is absent.
     pub profiles: HashMap<String, Arc<ProfileMeta>>,
-    /// A read failed, so an absent one may exist after all.
+    /// A read failed or was partial, so an absent one may exist after all.
     pub failed: bool,
 }
 
@@ -115,12 +116,12 @@ impl Profiles {
             }
         }
         for (key, batch) in self.join_or_start(absent) {
-            let Some(entries) = batch.await else {
-                failed = true;
-                continue;
-            };
-            if let Some(meta) = entries.get(&key).cloned().flatten() {
-                profiles.insert(key, meta);
+            match batch.await.as_ref().and_then(|b| b.get(&key)) {
+                Some(Some(meta)) => {
+                    profiles.insert(key, meta.clone());
+                }
+                Some(None) => {}
+                None => failed = true,
             }
         }
         Found { profiles, failed }
@@ -187,15 +188,16 @@ async fn load(
     if keys.len() == 1 {
         filter["limit"] = json!(1);
     }
-    let events = relay
+    let answer = relay
         .read(vec![filter])
         .await
         .map_err(|e| tracing::warn!("kind-0 read for {} pubkeys failed: {e}", keys.len()))
         .ok()?;
-    let mut newest = newest_profiles(events);
+    let mut newest = newest_profiles(answer.events);
     let entries: HashMap<String, Entry> = keys
         .iter()
         .map(|key| (key.clone(), newest.remove(key).map(Arc::new)))
+        .filter(|(_, entry)| entry.is_some() || !answer.partial)
         .collect();
     // Before `landing` drops, so there is no moment when a profile is in neither.
     for (key, entry) in &entries {
