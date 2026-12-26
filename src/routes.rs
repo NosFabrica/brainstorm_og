@@ -489,7 +489,7 @@ fn page_html(page: &Page) -> String {
 <title>{title}</title>
 {tags}</head>
 <body>
-<p>Viewing <a href="{page_url}">{title}</a> on Brainstorm — the Web of Trust layer for Nostr.</p>
+<p>Viewing <a href="{page_url}">{title}</a> on Brainstorm. Search Nostr through the people you trust.</p>
 </body>
 </html>"#
     )
@@ -509,7 +509,9 @@ fn meta_description(card: &Card) -> String {
             "{} followers · {} following on Brainstorm.",
             o.followers, o.following
         ),
-        None => "A Nostr profile on Brainstorm — the Web of Trust layer for Nostr.".to_string(),
+        None => {
+            "A Nostr profile on Brainstorm. Search Nostr through the people you trust.".to_string()
+        }
     }
 }
 
